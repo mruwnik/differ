@@ -44,6 +44,10 @@
             [differ.client.board-dnd-test]
             [differ.client.theme-test]))
 
+(defmethod cljs.test/report [:cljs.test/default :end-run-tests] [m]
+  (when-not (cljs.test/successful? m)
+    (set! (.-exitCode js/process) 1)))
+
 (defn main []
   ;; Never let app code under test open the real ~/.local/share/differ db,
   ;; even from namespaces whose fixtures don't call init-test-db!.
