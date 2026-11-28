@@ -1,7 +1,7 @@
 (ns differ.backend.github-test
   "Tests for the GitHub PR backend implementation.
    Tests pure functions and URL parsing - network calls are not tested here."
-  (:require [clojure.test :refer [deftest testing is]]
+  (:require [clojure.test :refer [deftest testing is are]]
             [differ.backend.github :as github]
             [differ.backend.protocol :as proto]))
 
@@ -108,3 +108,44 @@
     (let [backend (github/create-github-backend "my-org" "my-project.js" 1 "token")
           session-id (proto/session-id backend)]
       (is (= "github:my-org/my-project.js:1" session-id)))))
+
+;; ============================================================================
+;; conversation-items tests
+;; ============================================================================
+
+(def ^:private issue-comment
+  {:id "IC_1" :body "please rename X" :author {:login "alice"} :createdAt "2026-11-10T00:00:00Z"})
+
+(defn- review [state body]
+  {:id (str "R_" state) :state state :body body
+   :author {:login "bob"} :submittedAt "2026-11-12T00:00:00Z"})
+
+(deftest conversation-items-normalizes-comments-test
+  (is (= [{:id "IC_1" :kind "comment" :text "please rename X"
+           :author "alice" :created-at "2026-11-10T00:00:00Z"}]
+         (github/conversation-items [issue-comment] [] nil))))
+
+(deftest conversation-items-normalizes-reviews-test
+  (is (= [{:id "R_CHANGES_REQUESTED" :kind "review" :state "CHANGES_REQUESTED"
+           :text "fix the tests" :author "bob" :created-at "2026-11-12T00:00:00Z"}]
+         (github/conversation-items [] [(review "CHANGES_REQUESTED" "fix the tests")] nil))))
+
+;; An empty COMMENTED review is just the wrapper GitHub creates around inline
+;; thread comments, which get-comments already returns.
+(deftest conversation-items-review-filtering-test
+  (are [state body kept?]
+       (= kept? (boolean (seq (github/conversation-items [] [(review state body)] nil))))
+    "COMMENTED"         ""       false
+    "COMMENTED"         "nice"   true
+    "APPROVED"          ""       true
+    "CHANGES_REQUESTED" ""       true
+    "DISMISSED"         "old"    true
+    "PENDING"           "draft"  false))
+
+(deftest conversation-items-since-filter-test
+  (are [since ids]
+       (= ids (mapv :id (github/conversation-items
+                         [issue-comment] [(review "APPROVED" "lgtm")] since)))
+    nil                    ["IC_1" "R_APPROVED"]
+    "2026-11-11T00:00:00Z" ["R_APPROVED"]
+    "2026-11-12T00:00:00Z" []))

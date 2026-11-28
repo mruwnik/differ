@@ -153,6 +153,66 @@
     }
   }")
 
+(def pr-conversation-comments-query
+  "query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+    repository(owner: $owner, name: $repo) {
+      pullRequest(number: $number) {
+        comments(first: 100, after: $cursor) {
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            id
+            body
+            author { login }
+            createdAt
+          }
+        }
+      }
+    }
+  }")
+
+(def pr-reviews-query
+  "query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+    repository(owner: $owner, name: $repo) {
+      pullRequest(number: $number) {
+        reviews(first: 100, after: $cursor) {
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            id
+            state
+            body
+            author { login }
+            submittedAt
+          }
+        }
+      }
+    }
+  }")
+
+(defn- meaningful-review?
+  "Empty COMMENTED reviews only wrap inline thread comments, and PENDING
+   ones are unsubmitted drafts."
+  [{:keys [state body]}]
+  (and (not= "PENDING" state)
+       (or (not= "COMMENTED" state) (not (str/blank? body)))))
+
+(defn conversation-items
+  "Normalize PR conversation comments and review nodes into feedback items,
+   oldest first, keeping only those created after `since` when given."
+  [comments reviews since]
+  (->> (concat
+        (map (fn [c]
+               {:id (:id c) :kind "comment" :text (:body c)
+                :author (get-in c [:author :login]) :created-at (:createdAt c)})
+             comments)
+        (->> reviews
+             (filter meaningful-review?)
+             (map (fn [r]
+                    {:id (:id r) :kind "review" :state (:state r) :text (:body r)
+                     :author (get-in r [:author :login]) :created-at (:submittedAt r)}))))
+       (filter #(or (nil? since) (> (js/Date. (:created-at %)) (js/Date. since))))
+       (sort-by :created-at)
+       vec))
+
 (def file-content-query
   "query($owner: String!, $repo: String!, $expression: String!) {
     repository(owner: $owner, name: $repo) {
@@ -519,6 +579,16 @@
                    (cond->> comments
                      true (filter #(not (:resolved %)))
                      since (filter #(> (js/Date. (:created-at %)) (js/Date. since)))))))))
+
+  (get-conversation [_ opts]
+    (let [params {:owner owner :repo repo :number pr-number}]
+      (-> (js/Promise.all
+           #js [(paginate-graphql token pr-conversation-comments-query params
+                                  [:repository :pullRequest :comments])
+                (paginate-graphql token pr-reviews-query params
+                                  [:repository :pullRequest :reviews])])
+          (.then (fn [[comments reviews]]
+                   (conversation-items comments reviews (:since opts)))))))
 
   (add-comment! [_ comment]
     (let [{:keys [file line text parent-id side]} comment

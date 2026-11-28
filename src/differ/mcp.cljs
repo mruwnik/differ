@@ -82,17 +82,17 @@
                   :required ["session_id" "paths" "agent_id"]}}
 
    {:name "get_review_state"
-    :description "Get current session state including files and all comments."
+    :description "Get current session state including files, all comments, and (for GitHub PRs) conversation: PR-level comments and submitted review bodies/states."
     :inputSchema {:type "object"
                   :properties {:session_id {:type "string"}}
                   :required ["session_id"]}}
 
    {:name "get_pending_feedback"
-    :description "Get unresolved comments and CI status. Returns {comments: [...], ci: {state, checks}}."
+    :description "Get unresolved comments, PR conversation (GitHub: top-level comments and submitted reviews with body and state), and CI status. Returns {comments: [...], conversation: [{id, kind, state?, text, author, created_at}], ci: {state, checks}}."
     :inputSchema {:type "object"
                   :properties {:session_id {:type "string"}
                                :since {:type "string"
-                                       :description "ISO datetime - only comments after this"}}
+                                       :description "ISO datetime - only comments and conversation items after this"}}
                   :required ["session_id"]}}
 
    {:name "add_comment"
@@ -277,9 +277,9 @@
                                :fields {:type "array"
                                         :items {:type "string"}
                                         :description (str "Project each task to these fields (id always included). Allowed: "
-                                                         (str/join ", " (sort (map #(str/replace (name %) "-" "_")
-                                                                                   boards/list-task-fields)))
-                                                         ". status/blocked_by reflect unresolved deps. \"notes\" fetches notes.")}
+                                                          (str/join ", " (sort (map #(str/replace (name %) "-" "_")
+                                                                                    boards/list-task-fields)))
+                                                          ". status/blocked_by reflect unresolved deps. \"notes\" fetches notes.")}
                                :limit {:type "integer"
                                        :minimum 1
                                        :description "Return at most this many tasks (after ordering); compare with total to see if truncated"}}
@@ -448,8 +448,8 @@
                                :fields {:type "array"
                                         :items {:type "string"}
                                         :description (str "Trim each row to these fields (id always included). Allowed: "
-                                                         (str/join ", " (sort (map #(str/replace (name %) "-" "_")
-                                                                                   boards/active-row-fields))))}}
+                                                          (str/join ", " (sort (map #(str/replace (name %) "-" "_")
+                                                                                    boards/active-row-fields))))}}
                   :required ["repo_path"]}}
 
    {:name "random_name"
@@ -479,7 +479,7 @@
                                :since_seq  {:type "integer"
                                             :description "Return events with seq > this. Default 0 (all buffered)."}
                                :timeout_ms {:type "integer"
-                                            :description "Max ms to block. Default 300000 (5 min). 0 = peek (return immediately)."}
+                                            :description "Max ms to block. Default and maximum 50000 (larger values are clamped, to stay under MCP clients' request timeout); loop on timed_out to wait longer. 0 = peek (return immediately)."}
                                :max_events {:type "integer"
                                             :description "Max events to return in one call. Default 50, capped at 500."}}
                   :required ["scope"]}}
@@ -847,8 +847,9 @@
         ;; Fetch context, files, and comments via protocol
         (-> (js/Promise.all #js [(proto/get-context backend)
                                  (proto/get-changed-files backend)
-                                 (proto/get-comments backend)])
-            (.then (fn [[ctx files comments]]
+                                 (proto/get-comments backend)
+                                 (proto/get-conversation backend {})])
+            (.then (fn [[ctx files comments conversation]]
                      (cond-> {:session-id session-id
                               :project (:project session)
                               :branch (or (:head-branch ctx) (:branch session))
@@ -856,6 +857,7 @@
                               :repo-path (:repo-path session)
                               :files (mapv :path files)
                               :comments comments
+                              :conversation conversation
                               :unresolved-count (schema/count-unresolved-threads comments)}
                        ;; Include state/title for GitHub sessions
                        (:state ctx) (assoc :state (:state ctx))
@@ -866,10 +868,10 @@
     (fn [backend]
       (-> (js/Promise.all
            #js [(ensure-promise (proto/get-pending-comments backend {:since since}))
+                (ensure-promise (proto/get-conversation backend {:since since}))
                 (ensure-promise (proto/get-ci-status backend))])
-          (.then (fn [results]
-                   (let [[comments ci-status] results]
-                     {:comments comments :ci ci-status})))))))
+          (.then (fn [[comments conversation ci-status]]
+                   {:comments comments :conversation conversation :ci ci-status}))))))
 
 (defmethod handle-tool "add_comment" [_ {:keys [session-id] :as params}]
   (with-backend session-id
@@ -983,7 +985,7 @@
     {:task task}))
 
 (defmethod handle-tool "list_tasks" [_ {:keys [repo-path status worker-id assignee tags stale commit parent-id include-notes show-done
-                                                min-priority updated-since search fields limit]}]
+                                               min-priority updated-since search fields limit]}]
   (if-let [board (boards/get-board-by-repo repo-path)]
     (boards/query-tasks (:id board)
                         {:status status :worker-id worker-id :assignee assignee :tags tags :stale stale
@@ -1066,7 +1068,7 @@
       (sse/broadcast-all! :board-updated {:repo-path repo-path})
       updated)))
 
-(defmethod handle-tool "board_active"[_ {:keys [repo-path since-min quiet-min status limit fields]}]
+(defmethod handle-tool "board_active" [_ {:keys [repo-path since-min quiet-min status limit fields]}]
   (let [board (boards/get-board-by-repo repo-path)]
     (when-not board
       (throw (js/Error. (str "No board found for repo: " repo-path))))
@@ -1131,10 +1133,10 @@
            (not (neg? v)))))
 
 (def ^:private max-wait-timeout-ms
-  "Ceiling on wait_for_event's timeout. 10 minutes is already longer than
-   any reasonable agent pause; anything bigger risks holding HTTP sockets
-   open indefinitely."
-  (* 10 60 1000))
+  "Ceiling on wait_for_event's timeout. MCP clients (the TS SDK defaults to
+   60s) abort requests that take longer, so longer waits are clamped and
+   callers loop on timed_out."
+  50000)
 
 (def ^:private github-scope-prefix "github:")
 (def ^:private session-scope-prefix "session:")
@@ -1177,12 +1179,9 @@
       (not (non-negative-integer? max-events))
       {:error "max_events must be a non-negative integer"}
 
-      (and timeout-ms (> timeout-ms max-wait-timeout-ms))
-      {:error (str "timeout_ms must be <= " max-wait-timeout-ms)}
-
       :else
       (let [opts {:since-seq (or since-seq 0)
-                  :timeout-ms (if (nil? timeout-ms) 300000 timeout-ms)
+                  :timeout-ms (min (or timeout-ms max-wait-timeout-ms) max-wait-timeout-ms)
                   :max-events (or max-events 50)}]
         (if (str/starts-with? scope github-scope-prefix)
           ;; GitHub scopes go through github-events so the poller lifecycle

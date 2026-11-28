@@ -448,6 +448,9 @@
                           :state (pr/normalize-pr-state pr-state)
                           :status (if (:created result) :created :existing)}))))))))
 
+  (get-conversation [_ _opts]
+    (js/Promise.resolve []))
+
   (get-ci-status [_]
     ;; Local sessions don't have CI - return unknown
     (js/Promise.resolve {:state :unknown :checks []})))

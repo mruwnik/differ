@@ -212,7 +212,7 @@ The github and session scopes share the same ring buffer + wait infrastructure (
 
 - `scope` (required) — `"github:owner/repo"` or `"session:<session-id>"`
 - `since_seq` (default `0`) — return events with `seq > since_seq`
-- `timeout_ms` (default `300000`, max `600000`) — max ms to block; `0` = peek (return immediately)
+- `timeout_ms` (default and max `50000`; larger values are clamped to stay under MCP clients' request timeout) — max ms to block; `0` = peek (return immediately). Loop on `timed_out` to wait longer
 - `max_events` (default `50`, capped at `500`) — upper bound per response
 
 **Response shape:**

@@ -667,7 +667,7 @@
                           :since-seq 2})
         (is (= "session:local:abc123" (:scope @captured)))
         (is (= 2 (:since-seq @captured)))
-        (is (= 300000 (:timeout-ms @captured)))
+        (is (= 50000 (:timeout-ms @captured)))
         (is (= 50 (:max-events @captured)))
         (finally
           (set! differ.event-stream/wait-for-event orig))))))
@@ -684,10 +684,32 @@
       (try
         (mcp/handle-tool "wait_for_event" {:scope "github:a/b"})
         (is (= 0 (:since-seq @captured)))
-        (is (= 300000 (:timeout-ms @captured)))
+        (is (= 50000 (:timeout-ms @captured)))
         (is (= 50 (:max-events @captured)))
         (finally
           (set! differ.github-events/wait-for-scope! orig))))))
+
+(deftest wait-for-event-clamps-long-timeouts-test
+  (testing "timeouts past MCP clients' ~60s request timeout are clamped, not rejected"
+    (let [captured (atom nil)
+          orig differ.event-stream/wait-for-event]
+      (set! differ.event-stream/wait-for-event
+            (fn [opts]
+              (reset! captured opts)
+              (js/Promise.resolve
+               {:events [] :next-seq 0 :timed-out true})))
+      (try
+        (are [requested effective]
+             (do (mcp/handle-tool "wait_for_event"
+                                  {:scope "session:s" :timeout-ms requested})
+                 (= effective (:timeout-ms @captured)))
+          0       0
+          49999   49999
+          50000   50000
+          300000  50000
+          3600000 50000)
+        (finally
+          (set! differ.event-stream/wait-for-event orig))))))
 
 ;; Regression for the `github:session:foo/bar` dispatch confusion. The
 ;; old `parse-project` was permissive enough to split `session:foo/bar`

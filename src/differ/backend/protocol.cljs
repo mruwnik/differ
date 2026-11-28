@@ -140,6 +140,13 @@
      Local: pushes branch, creates PR (or finds existing), returns GitHub session ID
      GitHub: pushes branch (if repo-path in opts), returns existing PR info")
 
+  (get-conversation [this opts]
+    "Get PR-level feedback that isn't attached to a line: conversation
+     comments and submitted review bodies.
+     opts: {:since string?} - ISO datetime, only items after this
+     Returns promise of [{:id :kind (\"comment\" | \"review\") :state? :text :author :created-at}]
+     Local: returns [] (local comments are all returned by get-comments)")
+
   (get-ci-status [this]
     "Get CI/status check results for the PR's head commit.
      Returns promise of:
