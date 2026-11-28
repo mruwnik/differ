@@ -674,6 +674,11 @@
                      INSERT INTO oauth_clients (client_id, created_at) VALUES ('c1', 'x');")
       (.run (.prepare raw-db insert-state) "row1")
       (.exec raw-db "INSERT INTO oauth_access_tokens VALUES ('t1', 'u1', 'row1', 'x', 'x')")
+      ;; Real databases carry orphans from before foreign keys were enforced;
+      ;; they must not block the migration.
+      (.pragma raw-db "foreign_keys = OFF")
+      (.exec raw-db "INSERT INTO oauth_access_tokens VALUES ('orphan', 'deleted-user', NULL, 'x', 'x')")
+      (.pragma raw-db "foreign_keys = ON")
       (is (thrown? js/Error (.run (.prepare raw-db insert-state) "row2")))
       (db/run-migrations! raw-db)
       (db/run-migrations! raw-db)
@@ -681,7 +686,8 @@
       (is (= 2 (.-n (.get (.prepare raw-db "SELECT COUNT(*) AS n FROM oauth_state WHERE state = 'S'")))))
       (is (= "row1" (.-oauth_state_id (.get (.prepare raw-db "SELECT oauth_state_id FROM oauth_access_tokens")))))
       (is (= 1 (.pragma raw-db "foreign_keys" #js {:simple true})))
-      (is (empty? (.pragma raw-db "foreign_key_check")))
+      (is (= [["oauth_access_tokens" "users"]]
+             (mapv (fn [^js v] [(.-table v) (.-parent v)]) (.pragma raw-db "foreign_key_check"))))
       (finally
         (.close raw-db)
         (helpers/remove-dir dir)))))

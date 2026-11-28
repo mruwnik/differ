@@ -466,6 +466,9 @@
                                (.all (.prepare db "PRAGMA index_list(oauth_state)")))]
     (when unique-on-state?
       (let [fk-on (= 1 (.pragma db "foreign_keys" #js {:simple true}))
+            ;; Compared, not required empty: old databases can hold orphans
+            ;; in unrelated tables from before foreign keys were enforced.
+            violations-before (count (.pragma db "foreign_key_check"))
             cols "id, state, client_id, redirect_uri, redirect_uri_provided_explicitly,
                   code_challenge, scopes, code, user_id, stale, expires_at, created_at"
             rebuild (.transaction db
@@ -476,7 +479,7 @@
                                                     DROP TABLE oauth_state;
                                                     ALTER TABLE oauth_state_new RENAME TO oauth_state;"
                                                    oauth-state-indexes))
-                                    (when (seq (.pragma db "foreign_key_check"))
+                                    (when (> (count (.pragma db "foreign_key_check")) violations-before)
                                       (throw (js/Error. "oauth_state migration broke a foreign key")))))]
         (.pragma db "foreign_keys = OFF")
         (try
