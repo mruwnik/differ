@@ -668,14 +668,23 @@
         (.then (fn [_] {:resolved false}))))
 
   (submit-review! [_ opts]
-    (let [{:keys [body event] :or {event "COMMENT"}} opts
+    (let [{:keys [body commit-sha]} opts
+          event (or (:event opts) "COMMENT")
           approve? (= event "APPROVE")
           repo-name (str owner "/" repo)
           formatted-body (when body (with-attribution body opts))]
-      (if (and approve? (not (perms/approve-allowed? repo-name)))
+      (cond
+        (and approve? (not (perms/approve-allowed? repo-name)))
         (js/Promise.reject
-         (ex-info (str "Approving PRs on '" repo-name "' is not allowed (see :approve-whitelist in config.edn)")
+         (ex-info (str "Approving PRs on '" repo-name "' is not allowed by the server's :approve-whitelist")
                   {:code :permission-denied :repo repo-name}))
+
+        (and approve? (not (re-matches #"(?i)[0-9a-f]{40}" (str commit-sha))))
+        (js/Promise.reject
+         (ex-info "APPROVE needs commit_sha: the full 40-character SHA of the head commit you reviewed"
+                  {:code :invalid-params}))
+
+        :else
         ;; First, find any pending reviews authored by the current user
         (-> (graphql-request token pending-reviews-query
                              {:owner owner :repo repo :number pr-number})
@@ -683,6 +692,13 @@
                      (let [reviews (get-in data [:repository :pullRequest :reviews :nodes])
                            my-review (first (filter :viewerDidAuthor reviews))]
                        (cond
+                         ;; The token may be shared, so the pending review may hold someone else's draft
+                         (and approve? my-review)
+                         (throw (ex-info (str "Refusing to APPROVE: this account has a pending review ("
+                                              (:id my-review) ") that approving would publish. "
+                                              "Submit it as COMMENT first, or delete it on GitHub.")
+                                         {:code :pending-review :review-id (:id my-review)}))
+
                          ;; Have a pending review - submit it
                          my-review
                          (graphql-request token submit-review-mutation
@@ -693,15 +709,22 @@
                          (or approve? formatted-body)
                          (-> (graphql-request token pr-query {:owner owner :repo repo :number pr-number})
                              (.then (fn [pr-data]
-                                      (let [pr-node-id (get-in pr-data [:repository :pullRequest :id])]
+                                      (let [{pr-node-id :id head :headRefOid} (get-in pr-data [:repository :pullRequest])]
                                         (cond
                                           (not pr-node-id)
                                           (throw (ex-info "PR not found or inaccessible"
                                                           {:owner owner :repo repo :pr-number pr-number}))
 
+                                          ;; Without "dismiss stale approvals", an approval of an older commit still counts
+                                          (and approve? (not= (str/lower-case commit-sha) (str/lower-case head)))
+                                          (throw (ex-info (str "Refusing to APPROVE: the PR head is now " head
+                                                               ", not the reviewed " commit-sha)
+                                                          {:code :stale-head :head head}))
+
                                           approve?
                                           (graphql-request token add-review-mutation
                                                            {:input (cond-> {:pullRequestId pr-node-id
+                                                                            :commitOID commit-sha
                                                                             :event event}
                                                                      formatted-body (assoc :body formatted-body))})
 

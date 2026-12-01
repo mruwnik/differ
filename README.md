@@ -435,7 +435,7 @@ Its entries are merged over those in `config.edn` (an entry for the same repo ke
 
 ### Approve whitelist
 
-`submit_review` with `event: "APPROVE"` approves a GitHub PR as the signed-in user, but only in repos listed in `config.edn`:
+`submit_review` with `event: "APPROVE"` and `commit_sha` (the full SHA of the head you reviewed) approves a GitHub PR. It is refused if the PR head has moved since, or while the approving account has a pending review on the PR (submit that as COMMENT first), and only works in repos listed in `config.edn`:
 
 ```edn
 {:approve-whitelist ["owner/repo" "myorg/*"]}

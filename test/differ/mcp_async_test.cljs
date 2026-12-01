@@ -9,7 +9,10 @@
    don't need the full env) go here."
   (:require [clojure.test :refer [deftest testing is use-fixtures async]]
             [differ.mcp :as mcp]
-            [differ.boards :as boards]))
+            [differ.boards :as boards]
+            [differ.backend.protocol :as proto]
+            [differ.db :as db]
+            [differ.sessions :as sessions]))
 
 ;; No shared env needed — each test stubs the boards fns it calls.
 (use-fixtures :each
@@ -71,3 +74,25 @@
                  (.catch (fn [err]
                            (is false (str "promise rejected: " err))
                            (finish!))))))))
+
+;; The nil-event regression lived in this wiring, not the backend.
+(deftest tools-call-submit-review-passes-args-to-backend-test
+  (async done
+         (let [captured (atom nil)
+               backend (reify proto/ReviewBackend
+                         (submit-review! [_ opts]
+                           (reset! captured opts)
+                           (js/Promise.resolve {:submitted true})))]
+           (-> (with-redefs [db/get-session (constantly {:id "github:o/r:1"})
+                             sessions/create-backend (constantly (js/Promise.resolve {:backend backend}))]
+                 (mcp/handle-method "tools/call"
+                                    {:name "submit_review"
+                                     :arguments {:session_id "github:o/r:1"
+                                                 :body "LGTM"
+                                                 :commit_sha "0123456789abcdef0123456789abcdef01234567"}}))
+               (.then (fn [_]
+                        (is (= {:body "LGTM" :event nil
+                                :commit-sha "0123456789abcdef0123456789abcdef01234567"}
+                               (select-keys @captured [:body :event :commit-sha])))))
+               (.catch #(is false (str "rejected: " %)))
+               (.finally done)))))
