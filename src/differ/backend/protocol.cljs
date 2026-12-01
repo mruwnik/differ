@@ -158,7 +158,9 @@
         :checks [{:name string
                   :state :success|:failure|:pending|:error
                   :description string?
-                  :url string?}]}
+                  :url string?}]
+        :checks-unavailable string? - set when the token may see only :state
+                                      (no Checks: read); :checks is then []}
      Local: returns {:state :unknown :checks []} (no CI for local sessions)
      GitHub: queries statusCheckRollup on head commit"))
 

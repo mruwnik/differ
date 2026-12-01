@@ -338,27 +338,57 @@
                       (is (nil? pushed))))
              (.finally done))))
 
-;; A token without Checks: read gets a "not accessible" error per check-run
-;; context, while the rollup state is still readable.
+;; A token without Checks: read gets a FORBIDDEN error per check-run context,
+;; while the rollup state is still readable.
+(def ^:private contexts-forbidden
+  {:type "FORBIDDEN" :message "Resource not accessible by personal access token"
+   :path ["repository" "pullRequest" "commits" "nodes" 0 "commit" "statusCheckRollup" "contexts" "nodes" 0]})
+
+(defn- ci-status-with
+  "get-ci-status against a fake GitHub answering the full CI query with
+   `contexts-errors` and the state-only query with `state-errors`.
+   Resolves to {:ci .. :error .. :queries n}."
+  [contexts-errors state-errors]
+  (let [original js/globalThis.fetch
+        queries (atom 0)
+        backend (github/create-github-backend "owner" "repo" 1 "token")
+        rollup (fn [extra] {:repository {:pullRequest {:commits {:nodes [{:commit {:statusCheckRollup (merge {:state "SUCCESS"} extra)}}]}}}})]
+    (set! js/globalThis.fetch
+          (fn [_url opts]
+            (swap! queries inc)
+            (let [query (get (js->clj (js/JSON.parse (.-body opts))) "query")
+                  body (if (str/includes? query "contexts")
+                         (cond-> {:data (rollup {:contexts {:nodes [nil]}})} (seq contexts-errors) (assoc :errors contexts-errors))
+                         (cond-> {:data (rollup {})} (seq state-errors) (assoc :errors state-errors)))]
+              (js/Promise.resolve #js {:ok true :json #(js/Promise.resolve (clj->js body))}))))
+    (-> (proto/get-ci-status backend)
+        (.then (fn [ci] {:ci ci}) (fn [e] {:error e}))
+        (.then #(assoc % :queries @queries))
+        (.finally #(set! js/globalThis.fetch original)))))
+
 (deftest get-ci-status-without-check-run-access-test
   (async done
-         (let [original js/globalThis.fetch
-               backend (github/create-github-backend "owner" "repo" 1 "token")
-               rollup (fn [extra] {:repository {:pullRequest {:commits {:nodes [{:commit {:statusCheckRollup (merge {:state "SUCCESS"} extra)}}]}}}})]
-           (set! js/globalThis.fetch
-                 (fn [_url opts]
-                   (let [query (get (js->clj (js/JSON.parse (.-body opts))) "query")
-                         body (if (str/includes? query "contexts")
-                                {:data (rollup {:contexts {:nodes [nil]}})
-                                 :errors [{:message "Resource not accessible by personal access token"}]}
-                                {:data (rollup {})})]
-                     (js/Promise.resolve #js {:ok true :json #(js/Promise.resolve (clj->js body))}))))
-           (-> (proto/get-ci-status backend)
-               (.then (fn [ci]
-                        (is (= :success (:state ci)))
-                        (is (= [] (:checks ci)))
-                        (is (str/includes? (:checks-unavailable ci) "not accessible"))))
-               (.catch #(is false (str "rejected: " %)))
-               (.finally (fn []
-                           (set! js/globalThis.fetch original)
-                           (done)))))))
+         (-> (ci-status-with [contexts-forbidden] [])
+             (.then (fn [{:keys [ci queries]}]
+                      (is (= {:state :success :checks []
+                              :checks-unavailable "Resource not accessible by personal access token"}
+                             ci))
+                      (is (= 2 queries))))
+             (.finally done))))
+
+(deftest get-ci-status-propagates-other-errors-test
+  (async done
+         (-> (reduce (fn [p [contexts-errors state-errors queries]]
+                       (-> p
+                           (.then #(ci-status-with contexts-errors state-errors))
+                           (.then (fn [result]
+                                    (is (some? (:error result)) (pr-str contexts-errors state-errors))
+                                    (is (= queries (:queries result)))))))
+                     (js/Promise.resolve nil)
+                     [;; not a refusal of the check-run contexts: no fallback
+                      [[{:message "Something went wrong"}] [] 1]
+                      [[(dissoc contexts-forbidden :path)] [] 1]
+                      [[(assoc contexts-forbidden :path ["repository"])] [] 1]
+                      ;; the fallback fails too
+                      [[contexts-forbidden] [{:message "Something went wrong"}] 2]])
+             (.finally done))))

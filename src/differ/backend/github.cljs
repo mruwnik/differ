@@ -828,13 +828,16 @@
                                   contexts)})))
           ;; A token without Checks: read can't see check runs but can see the overall state
           (.catch (fn [err]
-                    (if-not (str/includes? (ex-message err) "Resource not accessible")
-                      (throw err)
-                      (-> (graphql-request token ci-state-query vars)
-                          (.then (fn [data]
-                                   {:state (state-of (rollup-of data))
-                                    :checks []
-                                    :checks-unavailable (ex-message err)}))))))))))
+                    (let [errors (-> err ex-data :original-error ex-data :errors)]
+                      (if-not (and (seq errors)
+                                   (every? #(and (= "FORBIDDEN" (:type %)) (some #{"contexts"} (:path %)))
+                                           errors))
+                        (throw err)
+                        (-> (graphql-request token ci-state-query vars)
+                            (.then (fn [data]
+                                     {:state (state-of (rollup-of data))
+                                      :checks []
+                                      :checks-unavailable (:message (first errors))})))))))))))
 
 ;; Constructor
 

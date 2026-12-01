@@ -88,7 +88,7 @@
                   :required ["session_id"]}}
 
    {:name "get_pending_feedback"
-    :description "Get unresolved comments, PR conversation (GitHub: top-level comments and submitted reviews with body and state), and CI status. Returns {comments: [...], conversation: [{id, kind, state?, text, author, created_at}], ci: {state, checks}}."
+    :description "Get unresolved comments, PR conversation (GitHub: top-level comments and submitted reviews with body and state), and CI status. Returns {comments: [...], conversation: [{id, kind, state?, text, author, created_at}], ci: {state, checks, checks_unavailable?}}. checks_unavailable says why checks is empty when the token may only see the overall state."
     :inputSchema {:type "object"
                   :properties {:session_id {:type "string"}
                                :since {:type "string"
