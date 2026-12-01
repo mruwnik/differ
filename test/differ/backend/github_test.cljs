@@ -337,3 +337,28 @@
                       (is (= :head-repo-missing (:code (ex-data error))))
                       (is (nil? pushed))))
              (.finally done))))
+
+;; A token without Checks: read gets a "not accessible" error per check-run
+;; context, while the rollup state is still readable.
+(deftest get-ci-status-without-check-run-access-test
+  (async done
+         (let [original js/globalThis.fetch
+               backend (github/create-github-backend "owner" "repo" 1 "token")
+               rollup (fn [extra] {:repository {:pullRequest {:commits {:nodes [{:commit {:statusCheckRollup (merge {:state "SUCCESS"} extra)}}]}}}})]
+           (set! js/globalThis.fetch
+                 (fn [_url opts]
+                   (let [query (get (js->clj (js/JSON.parse (.-body opts))) "query")
+                         body (if (str/includes? query "contexts")
+                                {:data (rollup {:contexts {:nodes [nil]}})
+                                 :errors [{:message "Resource not accessible by personal access token"}]}
+                                {:data (rollup {})})]
+                     (js/Promise.resolve #js {:ok true :json #(js/Promise.resolve (clj->js body))}))))
+           (-> (proto/get-ci-status backend)
+               (.then (fn [ci]
+                        (is (= :success (:state ci)))
+                        (is (= [] (:checks ci)))
+                        (is (str/includes? (:checks-unavailable ci) "not accessible"))))
+               (.catch #(is false (str "rejected: " %)))
+               (.finally (fn []
+                           (set! js/globalThis.fetch original)
+                           (done)))))))
