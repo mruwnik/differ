@@ -148,7 +148,9 @@
     ["owner/repo"]         "owner/other" false
     ["owner/*"]            "owner/other" true
     ["owner/*"]            "else/repo"   false
-    ["a/b" "owner/repo"]   "owner/repo"  true))
+    ["a/b" "owner/repo"]   "owner/repo"  true
+    ["Owner/Repo"]         "owner/repo"  true
+    ["owner/*"]            "OWNER/repo"  true))
 
 ;; ============================================================================
 ;; validate-push! tests

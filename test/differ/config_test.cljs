@@ -1,6 +1,6 @@
 (ns differ.config-test
   "Tests for configuration module."
-  (:require [clojure.test :refer [deftest testing is]]
+  (:require [clojure.test :refer [deftest testing is are]]
             [differ.config :as config]))
 
 ;; ============================================================================
@@ -193,3 +193,18 @@
 
   (testing "get-value returns nil for unknown keys"
     (is (nil? (config/get-value :nonexistent-key)))))
+
+(deftest approve-whitelist-env-test
+  (are [env-value expected]
+       (= expected
+          (try
+            (aset js/process.env "APPROVE_WHITELIST" env-value)
+            (config/reload!)
+            (config/get-value :approve-whitelist)
+            (finally
+              (js-delete js/process.env "APPROVE_WHITELIST")
+              (config/reload!))))
+    "[\"EquiStamp/backoffice\", \"myorg/*\"]" ["EquiStamp/backoffice" "myorg/*"]
+    "not json"                                  []
+    "{\"EquiStamp/backoffice\": []}"           []
+    "[1, 2]"                                    []))

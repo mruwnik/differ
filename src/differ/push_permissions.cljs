@@ -125,9 +125,12 @@
 
 (defn approve-allowed?
   "Whether submit_review may APPROVE PRs on repo (owner/repo).
-   Unlike pushes, an empty :approve-whitelist denies everything."
+   Unlike pushes, an empty :approve-whitelist denies everything.
+   Case-insensitive, as GitHub repo names are."
   [repo]
-  (boolean (some #(pattern-matches? % repo) (config/get-value :approve-whitelist))))
+  (let [repo (str/lower-case repo)]
+    (boolean (some #(pattern-matches? (str/lower-case %) repo)
+                   (config/get-value :approve-whitelist)))))
 
 (defn validate-push!
   "Validate that push is allowed, throwing if not.
