@@ -199,6 +199,20 @@
     (update config :push-whitelist merge env-whitelist)
     config))
 
+(defn- merge-approve-whitelist-from-env
+  "Replace :approve-whitelist with APPROVE_WHITELIST (a JSON array of repo
+   patterns) when it is set and valid."
+  [config env-file]
+  (let [json-str (get-env env-file "APPROVE_WHITELIST")
+        parsed (when json-str
+                 (try (js->clj (js/JSON.parse json-str))
+                      (catch :default _ nil)))]
+    (cond
+      (nil? json-str) config
+      (valid-whitelist-value? parsed) (assoc config :approve-whitelist parsed)
+      :else (do (js/console.warn "Ignoring APPROVE_WHITELIST: expected a JSON array of strings")
+                config))))
+
 (defn get-config
   "Get merged configuration (defaults + config.edn + env vars).
    Environment variables override file config for secrets.
@@ -211,7 +225,8 @@
                      (merge (read-config-file))
                      (merge-github-from-env env-file)
                      (merge-auth-from-env env-file)
-                     (merge-push-whitelist-from-env env-file))]
+                     (merge-push-whitelist-from-env env-file)
+                     (merge-approve-whitelist-from-env env-file))]
       (reset! config-cache merged)
       merged)))
 

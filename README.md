@@ -441,7 +441,7 @@ Its entries are merged over those in `config.edn` (an entry for the same repo ke
 {:approve-whitelist ["owner/repo" "myorg/*"]}
 ```
 
-Unlike the push whitelist, an empty list (the default) disables approving everywhere.
+Unlike the push whitelist, an empty list (the default) disables approving everywhere. Matching is case-insensitive. The `APPROVE_WHITELIST` environment variable (or `.env`), a JSON array such as `'["EquiStamp/backoffice"]'`, replaces the `config.edn` list.
 
 ### GitHub access
 
@@ -456,12 +456,13 @@ GitHub PR sessions and `request_review` need a GitHub token. Either create a Git
 | `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | GitHub OAuth App credentials |
 | `DIFFER_AUTH_USERNAME` / `DIFFER_AUTH_PASSWORD` | Optional. When both are set, require this username/password on the OAuth login page before issuing an MCP token. When unset, all authorization requests are auto-approved. Gates the MCP OAuth flow only — the web UI and `/api/*` remain unauthenticated (see MCP Integration). |
 | `PUSH_WHITELIST` | Push whitelist as JSON (see above) |
+| `APPROVE_WHITELIST` | Approve whitelist as a JSON array (see above) |
 | `DIFFER_EVENT_BUFFER_SIZE`, `DIFFER_GITHUB_POLL_INTERVAL_MS`, `DIFFER_GITHUB_POLLER_GRACE_MS` | Override the `wait_for_event` settings |
 | `DIFFER_CLAIM_LEASE_HOURS` | Override `:claim-lease-hours` |
 | `GDOCS_CREDS` | Path to the Google service-account key (default `resources/gcp-creds.json`) |
 | `XDG_DATA_HOME` | Data directory base; the SQLite database is `$XDG_DATA_HOME/differ/review.db` (default `~/.local/share/differ/review.db`) |
 
-`GITHUB_*`, `DIFFER_AUTH_*` and `PUSH_WHITELIST` may also be set in a `.env` file in the project root, which takes precedence over the environment; the other variables are read from the environment only.
+`GITHUB_*`, `DIFFER_AUTH_*`, `PUSH_WHITELIST` and `APPROVE_WHITELIST` may also be set in a `.env` file in the project root, which takes precedence over the environment; the other variables are read from the environment only.
 
 ## Security notes
 
