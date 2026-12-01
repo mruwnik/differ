@@ -112,7 +112,7 @@
 
       :github
       (let [{:keys [owner repo pr-number]} (parse-session-id session-id)
-            tokens (github-oauth/get-all-tokens)]
+            tokens (github-oauth/get-all-tokens owner repo)]
         (if (empty? tokens)
           (let [base (config/base-url)]
             (js/Promise.resolve
@@ -344,7 +344,7 @@
    Tries OAuth token first, falls back to PATs on org restriction errors."
   [{:keys [owner repo pr-number]}]
   (let [session-id (github-session-id owner repo pr-number)
-        tokens (github-oauth/get-all-tokens)]
+        tokens (github-oauth/get-all-tokens owner repo)]
     ;; Check if session exists
     (if-let [existing (db/get-session session-id)]
       (js/Promise.resolve {:session existing :is-new false})
@@ -476,7 +476,7 @@
      {:requires-pat true :settings-url ... :github-pat-url ... :message ...}
      {:error ...}"
   [{:keys [owner repo state limit]}]
-  (let [tokens (github-oauth/get-all-tokens)]
+  (let [tokens (github-oauth/get-all-tokens owner repo)]
     (if (empty? tokens)
       (let [base (config/base-url)]
         (js/Promise.resolve

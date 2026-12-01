@@ -1,7 +1,8 @@
 (ns differ.config
   "Configuration management.
 
-   Reads from resources/config.edn with sensible defaults.
+   Reads from resources/config.edn (or the file DIFFER_CONFIG names) with
+   sensible defaults.
    Environment variables override file config for secrets:
    - GITHUB_CLIENT_ID
    - GITHUB_CLIENT_SECRET
@@ -51,15 +52,21 @@
 
    ;; Repos (wildcards allowed, e.g. "myorg/*") whose PRs submit_review may
    ;; approve. Empty = approving is disabled everywhere.
-   :approve-whitelist []})
+   :approve-whitelist []
+
+   ;; GitHub token per repo: the first entry whose :repos match (wildcards
+   ;; allowed) is the only token used for that repo, pushes included.
+   ;; Unmatched repos use the tokens added through the web UI.
+   ;; Example: [{:repos ["myorg/*"] :token "github_pat_..."}]
+   :github-identities []})
 
 (defonce ^:private config-cache (atom nil))
 
 (defn- config-path []
   ;; NOTE: Uses js/__dirname which requires Node.js CommonJS mode.
   ;; If switching to ES modules, use import.meta.url instead.
-  (let [dir (path/dirname js/__dirname)]
-    (path/join dir "resources" "config.edn")))
+  (or (not-empty (aget js/process.env "DIFFER_CONFIG"))
+      (path/join (path/dirname js/__dirname) "resources" "config.edn")))
 
 (defn- read-config-file []
   (try
@@ -160,59 +167,6 @@
 
       :else config)))
 
-(defn- valid-whitelist-value?
-  "Check if a whitelist value is a valid array of strings."
-  [v]
-  (and (sequential? v)
-       (every? string? v)))
-
-(defn- parse-push-whitelist-env
-  "Parse PUSH_WHITELIST from env var as JSON.
-   Expected format: {\"owner/repo\": [\"branch1\", \"branch2\"]}
-   Values must be arrays of strings.
-   Returns nil if not set or invalid."
-  [env-file]
-  (when-let [json-str (get-env env-file "PUSH_WHITELIST")]
-    (try
-      (let [parsed (js/JSON.parse json-str)
-            as-clj (js->clj parsed)]
-        ;; Validate structure: must be map with arrays of strings as values
-        (if (and (map? as-clj)
-                 (every? valid-whitelist-value? (vals as-clj)))
-          as-clj
-          (do
-            (js/console.warn "PUSH_WHITELIST has invalid structure: expected {\"repo\": [\"branch\", ...]}")
-            nil)))
-      (catch :default e
-        (js/console.warn "Failed to parse PUSH_WHITELIST env var:" (.-message e))
-        nil))))
-
-(defn- merge-push-whitelist-from-env
-  "Merge push whitelist from PUSH_WHITELIST env var.
-   Uses shallow merge: env entries replace file entries with the same key.
-   For example, if config.edn has {\"org/repo\" [\"main\"]} and env has
-   {\"org/repo\" [\"develop\"]}, the result is {\"org/repo\" [\"develop\"]}.
-   New keys from env are added to the whitelist.
-   env-file should be pre-loaded via load-env-file."
-  [config env-file]
-  (if-let [env-whitelist (parse-push-whitelist-env env-file)]
-    (update config :push-whitelist merge env-whitelist)
-    config))
-
-(defn- merge-approve-whitelist-from-env
-  "Replace :approve-whitelist with APPROVE_WHITELIST (a JSON array of repo
-   patterns) when it is set and valid."
-  [config env-file]
-  (let [json-str (get-env env-file "APPROVE_WHITELIST")
-        parsed (when json-str
-                 (try (js->clj (js/JSON.parse json-str))
-                      (catch :default _ nil)))]
-    (cond
-      (nil? json-str) config
-      (valid-whitelist-value? parsed) (assoc config :approve-whitelist parsed)
-      :else (do (js/console.warn "Ignoring APPROVE_WHITELIST: expected a JSON array of strings")
-                config))))
-
 (defn get-config
   "Get merged configuration (defaults + config.edn + env vars).
    Environment variables override file config for secrets.
@@ -224,9 +178,7 @@
           merged (-> defaults
                      (merge (read-config-file))
                      (merge-github-from-env env-file)
-                     (merge-auth-from-env env-file)
-                     (merge-push-whitelist-from-env env-file)
-                     (merge-approve-whitelist-from-env env-file))]
+                     (merge-auth-from-env env-file))]
       (reset! config-cache merged)
       merged)))
 

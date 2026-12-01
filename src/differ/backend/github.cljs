@@ -6,32 +6,12 @@
             [differ.pull-request :as pr]
             [differ.push-permissions :as perms]
             [differ.util :as util]
-            [clojure.string :as str]
-            ["child_process" :as cp]))
+            [clojure.string :as str]))
 
 (defn- escape-regex
   "Escape special regex characters in a string."
   [s]
   (str/replace s #"[.*+?^${}()|\[\]\\]" "\\$&"))
-
-(defn- push-branch-async
-  "Push current branch to origin. Returns Promise of {:success bool :error string?}."
-  [repo-path branch]
-  (js/Promise.
-   (fn [resolve _]
-     (let [proc (cp/spawn "git" #js ["push" "-u" "origin" branch]
-                          #js {:cwd repo-path :encoding "utf8"})
-           stderr-chunks #js []]
-       (.on (.-stderr proc) "data" #(.push stderr-chunks %))
-       (.on proc "close"
-            (fn [code]
-              (if (zero? code)
-                (resolve {:success true})
-                (resolve {:success false
-                          :error (str/trim (.join stderr-chunks ""))}))))
-       (.on proc "error"
-            (fn [err]
-              (resolve {:success false :error (.-message err)})))))))
 
 ;; Use shared graphql-request from github-api
 (def ^:private graphql-request gh-api/graphql-request)
@@ -758,7 +738,7 @@
 
                      ;; PR is open - push if repo-path provided, then return existing
                      (:repo-path opts)
-                     (-> (push-branch-async (:repo-path opts) (:head-branch ctx))
+                     (-> (pr/push-branch! (:repo-path opts) (:head-branch ctx) owner repo)
                          (.then (fn [push-result]
                                   (when-not (:success push-result)
                                     (throw (ex-info (str "Push failed: " (:error push-result))

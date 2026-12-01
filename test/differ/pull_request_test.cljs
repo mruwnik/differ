@@ -1,6 +1,8 @@
 (ns differ.pull-request-test
   "Tests for pull request creation functionality."
   (:require [clojure.test :refer [deftest testing is use-fixtures]]
+            ["child_process" :as cp]
+            [clojure.string :as str]
             [differ.pull-request :as pr]
             [differ.test-helpers :as helpers]))
 
@@ -79,3 +81,24 @@
     (is (string? "relative/path"))
     ;; path/isAbsolute would return false for relative paths
     ))
+
+;; ============================================================================
+;; token-git-env tests
+;; ============================================================================
+
+(defn- git-with-token [token & args]
+  (str/trim (cp/execFileSync "git" (clj->js args)
+                             #js {:cwd *test-repo* :encoding "utf8"
+                                  :env (js/Object.assign #js {} js/process.env
+                                                         (clj->js (pr/token-git-env token)))})))
+
+(deftest token-git-env-test
+  (cp/execFileSync "git" #js ["remote" "add" "origin" "git@github.com:owner/repo.git"] #js {:cwd *test-repo*})
+  (testing "SSH push URLs are rewritten to https, where the token header applies"
+    (is (= "https://github.com/owner/repo.git"
+           (git-with-token "tok" "remote" "get-url" "--push" "origin"))))
+  (testing "the token is sent as GitHub's x-access-token basic auth"
+    (is (= "Authorization: Basic eC1hY2Nlc3MtdG9rZW46dG9r"
+           (git-with-token "tok" "config" "--get" "http.https://github.com/.extraheader"))))
+  (testing "credential helpers are disabled, so a rejected token can't fall back to stored credentials"
+    (is (= "command" (last (str/split-lines (git-with-token "tok" "config" "--show-scope" "--get-all" "credential.helper")))))))

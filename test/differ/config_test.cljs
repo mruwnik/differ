@@ -1,7 +1,10 @@
 (ns differ.config-test
   "Tests for configuration module."
-  (:require [clojure.test :refer [deftest testing is are]]
-            [differ.config :as config]))
+  (:require [clojure.test :refer [deftest testing is]]
+            ["fs" :as fs]
+            ["path" :as path]
+            [differ.config :as config]
+            [differ.test-helpers :as helpers]))
 
 ;; ============================================================================
 ;; defaults tests
@@ -194,17 +197,17 @@
   (testing "get-value returns nil for unknown keys"
     (is (nil? (config/get-value :nonexistent-key)))))
 
-(deftest approve-whitelist-env-test
-  (are [env-value expected]
-       (= expected
-          (try
-            (aset js/process.env "APPROVE_WHITELIST" env-value)
-            (config/reload!)
-            (config/get-value :approve-whitelist)
-            (finally
-              (js-delete js/process.env "APPROVE_WHITELIST")
-              (config/reload!))))
-    "[\"EquiStamp/backoffice\", \"myorg/*\"]" ["EquiStamp/backoffice" "myorg/*"]
-    "not json"                                  []
-    "{\"EquiStamp/backoffice\": []}"           []
-    "[1, 2]"                                    []))
+(deftest differ-config-env-test
+  (testing "DIFFER_CONFIG points at the config file, merged over the defaults"
+    (let [dir (helpers/create-temp-dir "differ-config")
+          file (path/join dir "config.edn")]
+      (fs/writeFileSync file (pr-str {:approve-whitelist ["EquiStamp/backoffice"]}))
+      (try
+        (aset js/process.env "DIFFER_CONFIG" file)
+        (config/reload!)
+        (is (= ["EquiStamp/backoffice"] (config/get-value :approve-whitelist)))
+        (is (= (:port config/defaults) (config/get-value :port)))
+        (finally
+          (js-delete js/process.env "DIFFER_CONFIG")
+          (config/reload!)
+          (helpers/remove-dir dir))))))

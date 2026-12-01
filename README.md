@@ -383,7 +383,7 @@ commit sepukku for doing such a good job.
 
 ## Configuration
 
-Edit `resources/config.edn` to customize settings:
+Edit `resources/config.edn` to customize settings, or point `DIFFER_CONFIG` at another EDN file. Either way the file is merged over the built-in defaults, with each top-level key replacing the default wholesale:
 
 ```edn
 {:port 8576
@@ -425,14 +425,6 @@ The pushes `request_review` makes when it creates a new PR can be restricted via
 - **Branch patterns**: Can use wildcards like `"feature/*"` to match branches
 - `"*"` matches anything
 
-The whitelist can also be set via the `PUSH_WHITELIST` environment variable (or `.env`) as JSON:
-
-```bash
-export PUSH_WHITELIST='{"owner/repo": ["main", "develop"]}'
-```
-
-Its entries are merged over those in `config.edn` (an entry for the same repo key replaces it). An unset or empty `PUSH_WHITELIST`, `{}`, or invalid JSON (logged as a warning) leaves the `config.edn` whitelist unchanged, so with the shipped config all repos and branches are allowed.
-
 ### Approve whitelist
 
 `submit_review` with `event: "APPROVE"` approves a GitHub PR as the signed-in user, but only in repos listed in `config.edn`:
@@ -441,11 +433,18 @@ Its entries are merged over those in `config.edn` (an entry for the same repo ke
 {:approve-whitelist ["owner/repo" "myorg/*"]}
 ```
 
-Unlike the push whitelist, an empty list (the default) disables approving everywhere. Matching is case-insensitive. The `APPROVE_WHITELIST` environment variable (or `.env`), a JSON array such as `'["EquiStamp/backoffice"]'`, replaces the `config.edn` list.
+Unlike the push whitelist, an empty list (the default) disables approving everywhere. Matching is case-insensitive.
 
 ### GitHub access
 
-GitHub PR sessions and `request_review` need a GitHub token. Either create a GitHub OAuth App with the callback URL `http://localhost:8576/oauth/github/callback` (the port is `:port` from `config.edn`) and set `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` (see `.env.example`), then sign in from the web UI; or add a personal access token in the web UI or with `scripts/setup.sh --github-pat <token>`.
+GitHub PR sessions and `request_review` need a GitHub token. Either create a GitHub OAuth App with the callback URL `http://localhost:8576/oauth/github/callback` (the port is `:port` from `config.edn`) and set `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` (see `.env.example`), then sign in from the web UI; or add a personal access token in the web UI; or list tokens per repo in `config.edn`:
+
+```edn
+{:github-identities [{:repos ["myorg/backoffice"] :token "github_pat_bot..."}
+                     {:repos ["myorg/*" "me/*"] :token "github_pat_me..."}]}
+```
+
+The first entry whose `:repos` match (same wildcards as the whitelists, case-insensitive) supplies the only token used for that repo: every GitHub API call and `git push`. If it fails, nothing falls back to another token. Repos matching no entry use the web UI tokens. A catch-all `{:repos ["*"] ...}` entry therefore disables the web UI tokens.
 
 ### Environment variables
 
@@ -455,14 +454,13 @@ GitHub PR sessions and `request_review` need a GitHub token. Either create a Git
 | `DIFFER_URL` | Base URL advertised in the MCP OAuth metadata (default `http://localhost:<:port>`); also the URL the review stop hook calls |
 | `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | GitHub OAuth App credentials |
 | `DIFFER_AUTH_USERNAME` / `DIFFER_AUTH_PASSWORD` | Optional. When both are set, require this username/password on the OAuth login page before issuing an MCP token. When unset, all authorization requests are auto-approved. Gates the MCP OAuth flow only — the web UI and `/api/*` remain unauthenticated (see MCP Integration). |
-| `PUSH_WHITELIST` | Push whitelist as JSON (see above) |
-| `APPROVE_WHITELIST` | Approve whitelist as a JSON array (see above) |
+| `DIFFER_CONFIG` | Path of the EDN config file (default `resources/config.edn`) |
 | `DIFFER_EVENT_BUFFER_SIZE`, `DIFFER_GITHUB_POLL_INTERVAL_MS`, `DIFFER_GITHUB_POLLER_GRACE_MS` | Override the `wait_for_event` settings |
 | `DIFFER_CLAIM_LEASE_HOURS` | Override `:claim-lease-hours` |
 | `GDOCS_CREDS` | Path to the Google service-account key (default `resources/gcp-creds.json`) |
 | `XDG_DATA_HOME` | Data directory base; the SQLite database is `$XDG_DATA_HOME/differ/review.db` (default `~/.local/share/differ/review.db`) |
 
-`GITHUB_*`, `DIFFER_AUTH_*`, `PUSH_WHITELIST` and `APPROVE_WHITELIST` may also be set in a `.env` file in the project root, which takes precedence over the environment; the other variables are read from the environment only.
+`GITHUB_*` and `DIFFER_AUTH_*` may also be set in a `.env` file in the project root, which takes precedence over the environment; the other variables are read from the environment only.
 
 ## Security notes
 

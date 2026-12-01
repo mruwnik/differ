@@ -1,8 +1,10 @@
 (ns differ.github-oauth-test
   "Tests for GitHub OAuth flow implementation.
    Tests configuration, URL generation, token management, and flow logic."
-  (:require [clojure.test :refer [deftest testing is use-fixtures]]
+  (:require [clojure.test :refer [deftest testing is use-fixtures are]]
             [clojure.string :as str]
+            [differ.config :as config]
+            [differ.db :as db]
             [differ.github-oauth :as gh-oauth]
             [differ.test-helpers :as helpers]))
 
@@ -134,17 +136,37 @@
 
 (deftest get-all-tokens-test
   (testing "returns a collection"
-    (let [tokens (gh-oauth/get-all-tokens)]
+    (let [tokens (gh-oauth/get-all-tokens "owner" "repo")]
       (is (seqable? tokens))))
 
   (testing "filters out expired tokens"
     ;; get-all-tokens should only return valid (non-expired) tokens
-    (let [tokens (gh-oauth/get-all-tokens)
+    (let [tokens (gh-oauth/get-all-tokens "owner" "repo")
           now (js/Date.now)]
       (doseq [token tokens]
         ;; Each token should either have no expiry or a future expiry
         (is (or (nil? (:expires-at token))
                 (> (js/Date.parse (:expires-at token)) now)))))))
+
+(def ^:private identities
+  [{:repos ["EquiStamp/backoffice"] :token "bot"}
+   {:repos ["EquiStamp/*" "mruwnik/*"] :token "dan"}])
+
+;; A matching :github-identities entry is the only token used for that repo;
+;; anything else falls back to the stored (web UI) tokens.
+(deftest get-all-tokens-github-identities-test
+  (are [configured owner repo expected]
+       (= expected
+          (with-redefs [config/get-value #(get {:github-identities configured} %)
+                        db/get-all-github-tokens (constantly [{:access-token "stored"}])]
+            (map :access-token (gh-oauth/get-all-tokens owner repo))))
+    identities "EquiStamp" "backoffice" ["bot"]
+    identities "equistamp" "BACKOFFICE" ["bot"]
+    identities "EquiStamp" "other"      ["dan"]
+    identities "mruwnik"   "differ"     ["dan"]
+    identities "someone"   "else"       ["stored"]
+    []         "EquiStamp" "backoffice" ["stored"]
+    nil        "EquiStamp" "backoffice" ["stored"]))
 
 ;; ============================================================================
 ;; Store Token Logic Tests

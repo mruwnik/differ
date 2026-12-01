@@ -57,12 +57,14 @@
 (defn- exec-git-async
   "Execute git command asynchronously, returning a Promise.
    Resolves to {:success true :stdout string} or {:success false :error string}.
-   Uses spawn with args array to avoid shell injection vulnerabilities."
-  [repo-path args]
+   Uses spawn with args array to avoid shell injection vulnerabilities.
+   `env` is added to the process environment."
+  [repo-path args & [env]]
   (js/Promise.
    (fn [resolve _reject]
      (let [proc (cp/spawn "git" (clj->js args)
-                          #js {:cwd repo-path :encoding "utf8"})
+                          #js {:cwd repo-path :encoding "utf8"
+                               :env (js/Object.assign #js {} js/process.env (clj->js env))})
            stdout-chunks #js []
            stderr-chunks #js []]
        (.on (.-stdout proc) "data" #(.push stdout-chunks %))
@@ -154,15 +156,35 @@
                  (:stdout result))))
       (.catch (fn [_] nil))))
 
-(defn- push-branch!
+(defn token-git-env
+  "Git config (as env vars) that authenticates to github.com with `token`.
+   SSH push URLs are rewritten to https so the token applies, and credential
+   helpers are cleared so a rejected token can't fall back to stored credentials."
+  [token]
+  (let [settings [["http.https://github.com/.extraheader"
+                   (str "Authorization: Basic "
+                        (.toString (js/Buffer.from (str "x-access-token:" token)) "base64"))]
+                  ["url.https://github.com/.pushInsteadOf" "git@github.com:"]
+                  ["url.https://github.com/.pushInsteadOf" "ssh://git@github.com/"]
+                  ["credential.helper" ""]]]
+    (into {"GIT_CONFIG_COUNT" (str (count settings))
+           "GIT_TERMINAL_PROMPT" "0"}
+          (mapcat (fn [i [k v]] [[(str "GIT_CONFIG_KEY_" i) k] [(str "GIT_CONFIG_VALUE_" i) v]])
+                  (range) settings))))
+
+(defn push-branch!
   "Push current branch to origin with tracking.
    Uses 'git push -u origin <branch>' which:
    - Creates the remote branch if it doesn't exist
    - Fast-forwards if remote branch exists and is an ancestor
    - FAILS if remote branch has diverged (no force push)
+   Pushes with the :github-identities token for owner/repo when one matches,
+   otherwise with git's own credentials.
    Returns Promise of {:success true} or {:success false :error string}."
-  [repo-path branch]
-  (exec-git-async repo-path ["push" "-u" "origin" branch]))
+  [repo-path branch owner repo]
+  (let [identity (github-oauth/configured-identity owner repo)]
+    (exec-git-async repo-path ["push" "-u" "origin" branch]
+                    (when identity (token-git-env (:token identity))))))
 
 (defn- get-existing-pr
   "Check if a PR already exists for this branch.
@@ -236,7 +258,7 @@
      {:pr-url ... :pr-number ... :created true/false ...} on success
      Rejects with ex-info on failure."
   [token {:keys [repo-path owner repo-name branch base title body draft]}]
-  (-> (push-branch! repo-path branch)
+  (-> (push-branch! repo-path branch owner repo-name)
       (.then (fn [push-result]
                (when-not (:success push-result)
                  (throw (ex-info (str "Push failed: " (:error push-result))
@@ -325,7 +347,7 @@
          ;; Step 5: Validate permissions
          (let [{:keys [repo]} (perms/validate-push! repo-path remote-url branch)
                [owner repo-name] (str/split repo #"/" 2)
-               tokens (github-oauth/get-all-tokens)]
+               tokens (github-oauth/get-all-tokens owner repo-name)]
 
            ;; Step 6: Check for tokens
            (when (empty? tokens)

@@ -367,7 +367,7 @@
   [scope]
   (if-let [[owner repo _project] (parse-scope scope)]
     (-> (try-tokens-with-fallback
-         (github-oauth/get-all-tokens)
+         (github-oauth/get-all-tokens owner repo)
          (fn [token-record]
            (gh-api/list-prs-for-poller (:access-token token-record) owner repo {})))
         (.then (fn [outcome]
@@ -383,7 +383,7 @@
   [scope pr-number]
   (if-let [[owner repo _project] (parse-scope scope)]
     (-> (try-tokens-with-fallback
-         (github-oauth/get-all-tokens)
+         (github-oauth/get-all-tokens owner repo)
          (fn [token-record]
            (gh-api/get-pr-merge-status (:access-token token-record)
                                        owner repo pr-number)))
