@@ -1,8 +1,6 @@
 (ns differ.main
   "Main entry point for the Differ server."
-  (:require ["path" :as path]
-            ["fs" :as fs]
-            [clojure.edn :as edn]
+  (:require [differ.config :as config]
             [differ.db :as db]
             [differ.app :refer [create-app]]
             [differ.event-stream :as event-stream]
@@ -10,21 +8,10 @@
 
 (defonce ^:private server (atom nil))
 
-(defn- config-path []
-  (let [dir (path/dirname js/__dirname)]
-    (path/join dir "resources" "config.edn")))
-
-(defn- read-config []
-  (try
-    (-> (fs/readFileSync (config-path) "utf8")
-        edn/read-string)
-    (catch :default _
-      {})))
-
 (defn- get-port []
-  (or (some-> js/process.env.PORT js/parseInt)
-      (:port (read-config))
-      8576))
+  ;; Read the config even when PORT is set: that validates it, so a bad one stops startup
+  (let [configured (config/get-value :port)]
+    (or (some-> js/process.env.PORT js/parseInt) configured)))
 
 (defn start []
   (when-not @server

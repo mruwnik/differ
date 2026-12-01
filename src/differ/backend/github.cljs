@@ -6,32 +6,12 @@
             [differ.pull-request :as pr]
             [differ.push-permissions :as perms]
             [differ.util :as util]
-            [clojure.string :as str]
-            ["child_process" :as cp]))
+            [clojure.string :as str]))
 
 (defn- escape-regex
   "Escape special regex characters in a string."
   [s]
   (str/replace s #"[.*+?^${}()|\[\]\\]" "\\$&"))
-
-(defn- push-branch-async
-  "Push current branch to origin. Returns Promise of {:success bool :error string?}."
-  [repo-path branch]
-  (js/Promise.
-   (fn [resolve _]
-     (let [proc (cp/spawn "git" #js ["push" "-u" "origin" branch]
-                          #js {:cwd repo-path :encoding "utf8"})
-           stderr-chunks #js []]
-       (.on (.-stderr proc) "data" #(.push stderr-chunks %))
-       (.on proc "close"
-            (fn [code]
-              (if (zero? code)
-                (resolve {:success true})
-                (resolve {:success false
-                          :error (str/trim (.join stderr-chunks ""))}))))
-       (.on proc "error"
-            (fn [err]
-              (resolve {:success false :error (.-message err)})))))))
 
 ;; Use shared graphql-request from github-api
 (def ^:private graphql-request gh-api/graphql-request)
@@ -83,6 +63,7 @@
         author { login }
         baseRefName
         headRefName
+        headRepository { nameWithOwner }
         baseRefOid
         headRefOid
         createdAt
@@ -435,6 +416,7 @@
                     :state (str/lower-case (or (:state pr) ""))
                     :base-branch (:baseRefName pr)
                     :head-branch (:headRefName pr)
+                    :head-repo (get-in pr [:headRepository :nameWithOwner])
                     :base-sha (:baseRefOid pr)
                     :head-sha (:headRefOid pr)
                     :created-at (:createdAt pr)
@@ -781,12 +763,25 @@
 
                      ;; PR is open - push if repo-path provided, then return existing
                      (:repo-path opts)
-                     (-> (push-branch-async (:repo-path opts) (:head-branch ctx))
-                         (.then (fn [push-result]
-                                  (when-not (:success push-result)
-                                    (throw (ex-info (str "Push failed: " (:error push-result))
-                                                    {:code :push-failed})))
-                                  (format-existing-pr-result (proto/session-id this) pr-url (:state ctx)))))
+                     (let [{:keys [head-repo head-branch]} ctx
+                           permission (when head-repo (perms/check-permission head-repo head-branch))]
+                       (cond
+                         ;; Pushing to the base repo instead would create a branch nobody pushed there
+                         (not head-repo)
+                         (throw (ex-info "The PR's head repository no longer exists, so there's nowhere to push"
+                                         {:code :head-repo-missing}))
+
+                         (not (:allowed permission))
+                         (throw (ex-info (:reason permission) {:code :permission-denied}))
+
+                         :else
+                         (-> (let [[head-owner head-name] (str/split head-repo #"/" 2)]
+                               (pr/push-branch! (:repo-path opts) head-branch head-owner head-name))
+                             (.then (fn [push-result]
+                                      (when-not (:success push-result)
+                                        (throw (ex-info (str "Push failed: " (:error push-result))
+                                                        {:code :push-failed})))
+                                      (format-existing-pr-result (proto/session-id this) pr-url (:state ctx)))))))
 
                      ;; PR is open, no repo-path - just return existing
                      :else

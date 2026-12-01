@@ -123,14 +123,17 @@
     ;; No whitelist configured - allow all
     {:allowed true}))
 
+(defn repo-matches?
+  "Whether owner/repo matches a wildcard pattern, case-insensitively as
+   GitHub repo names are."
+  [pattern repo]
+  (pattern-matches? (str/lower-case pattern) (str/lower-case repo)))
+
 (defn approve-allowed?
   "Whether submit_review may APPROVE PRs on repo (owner/repo).
-   Unlike pushes, an empty :approve-whitelist denies everything.
-   Case-insensitive, as GitHub repo names are."
+   Unlike pushes, an empty :approve-whitelist denies everything."
   [repo]
-  (let [repo (str/lower-case repo)]
-    (boolean (some #(pattern-matches? (str/lower-case %) repo)
-                   (config/get-value :approve-whitelist)))))
+  (boolean (some #(repo-matches? % repo) (config/get-value :approve-whitelist))))
 
 (defn validate-push!
   "Validate that push is allowed, throwing if not.

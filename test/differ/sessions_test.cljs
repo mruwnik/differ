@@ -355,7 +355,7 @@
            (with-async-mock
              (fn [f] (set! github-oauth/get-all-tokens f))
              (fn [] github-oauth/get-all-tokens)
-             (fn [] [])
+             (fn [_owner _repo] [])
              (fn []
                (-> (sessions/list-github-prs {:owner "foo" :repo "bar"
                                               :state "open" :limit 30})
@@ -389,7 +389,7 @@
     (async done
            (let [restore
                  (install-mocks!
-                  [[tokens-fn   (fn [] [{:access-token "tok1"}])]
+                  [[tokens-fn   (fn [_owner _repo] [{:access-token "tok1"}])]
                    [sessions-fn (fn [_project]
                                   [{:id "github:foo/bar:42"
                                     :session-type "github"
@@ -434,7 +434,7 @@
     (async done
            (let [restore
                  (install-mocks!
-                  [[tokens-fn  (fn [] [{:access-token "tok1"}])]
+                  [[tokens-fn  (fn [_owner _repo] [{:access-token "tok1"}])]
                    [list-prs-fn (fn [_tok _o _r _opts]
                                   (js/Promise.reject
                                    (js/Error. "Resource not accessible by integration")))]])]
@@ -456,7 +456,7 @@
     (async done
            (let [restore
                  (install-mocks!
-                  [[tokens-fn  (fn [] [{:access-token "tok1"}])]
+                  [[tokens-fn  (fn [_owner _repo] [{:access-token "tok1"}])]
                    [list-prs-fn (fn [_tok _o _r _opts]
                                   (js/Promise.reject (js/Error. "network down")))]])]
              (-> (sessions/list-github-prs {:owner "foo" :repo "bar"

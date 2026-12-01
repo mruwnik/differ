@@ -3,6 +3,7 @@
    Handles authorization, token exchange, and token storage."
   (:require [differ.config :as config]
             [differ.db :as db]
+            [differ.push-permissions :as perms]
             [differ.util :as util]))
 
 (def github-oauth-base "https://github.com")
@@ -100,12 +101,22 @@
     (when (token-valid? token)
       token)))
 
+(defn configured-identity
+  "The first :github-identities entry whose :repos match owner/repo, or nil."
+  [owner repo]
+  (let [repo-name (str owner "/" repo)]
+    (some (fn [entry] (when (some #(perms/repo-matches? % repo-name) (:repos entry)) entry))
+          (config/get-value :github-identities))))
+
 (defn get-all-tokens
-  "Get all GitHub tokens (OAuth + PATs) ordered for fallback.
-   OAuth tokens come first, then PATs by most recently updated.
-   Filters out expired tokens."
-  []
-  (filter token-valid? (db/get-all-github-tokens)))
+  "GitHub tokens to try for owner/repo, in order. A matching :github-identities
+   entry's token is the only one, so a failing token never falls back to
+   another identity. Otherwise all stored tokens: OAuth first, then PATs by
+   most recently updated, expired ones filtered out."
+  [owner repo]
+  (if-let [entry (configured-identity owner repo)]
+    [{:access-token (:token entry) :name (str ":github-identities " (:repos entry))}]
+    (filter token-valid? (db/get-all-github-tokens))))
 
 (defn list-tokens
   "List all stored GitHub tokens.

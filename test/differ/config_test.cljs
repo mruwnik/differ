@@ -1,7 +1,10 @@
 (ns differ.config-test
   "Tests for configuration module."
   (:require [clojure.test :refer [deftest testing is are]]
-            [differ.config :as config]))
+            ["fs" :as fs]
+            ["path" :as path]
+            [differ.config :as config]
+            [differ.test-helpers :as helpers]))
 
 ;; ============================================================================
 ;; defaults tests
@@ -194,17 +197,69 @@
   (testing "get-value returns nil for unknown keys"
     (is (nil? (config/get-value :nonexistent-key)))))
 
-(deftest approve-whitelist-env-test
-  (are [env-value expected]
-       (= expected
-          (try
-            (aset js/process.env "APPROVE_WHITELIST" env-value)
-            (config/reload!)
-            (config/get-value :approve-whitelist)
-            (finally
-              (js-delete js/process.env "APPROVE_WHITELIST")
-              (config/reload!))))
-    "[\"EquiStamp/backoffice\", \"myorg/*\"]" ["EquiStamp/backoffice" "myorg/*"]
-    "not json"                                  []
-    "{\"EquiStamp/backoffice\": []}"           []
-    "[1, 2]"                                    []))
+(deftest differ-config-env-test
+  (testing "DIFFER_CONFIG points at the config file, merged over the defaults"
+    (let [dir (helpers/create-temp-dir "differ-config")
+          file (path/join dir "config.edn")]
+      (fs/writeFileSync file (pr-str {:approve-whitelist ["EquiStamp/backoffice"]}))
+      (try
+        (aset js/process.env "DIFFER_CONFIG" file)
+        (config/reload!)
+        (is (= ["EquiStamp/backoffice"] (config/get-value :approve-whitelist)))
+        (is (= (:port config/defaults) (config/get-value :port)))
+        (finally
+          (js-delete js/process.env "DIFFER_CONFIG")
+          (config/reload!)
+          (helpers/remove-dir dir))))))
+
+(deftest config-problems-test
+  (are [config problem?]
+       (= problem? (boolean (seq (config/config-problems (merge config/defaults config)))))
+    {}                                                          false
+    {:github-identities [{:repos ["o/*" "*"] :token "t"}]}      false
+    {:github-identities [{:repos "o/*" :token "t"}]}            true
+    {:github-identities [{:repos [] :token "t"}]}               true
+    {:github-identities [{:repos [""] :token "t"}]}             true
+    {:github-identities [{:repos ["o/r"]}]}                     true
+    {:github-identities [{:repos ["o/r"] :token " "}]}          true
+    {:github-identities {:repos ["o/r"] :token "t"}}            true
+    {:approve-whitelist ["o/r" "o/*"]}                          false
+    {:approve-whitelist "*"}                                    true
+    {:approve-whitelist [""]}                                   true
+    {:push-whitelist {"o/*" ["claude/*"]}}                      false
+    {:push-whitelist {"o/*" "claude/*"}}                        true
+    {:push-whitelist ["o/*"]}                                   true))
+
+;; Silently ignoring a deployment's PUSH_WHITELIST would allow every push.
+(deftest removed-env-vars-fail-loudly-test
+  (are [env-var]
+       (try
+         (aset js/process.env env-var "[]")
+         (config/reload!)
+         false
+         (catch :default e
+           (boolean (re-find #"DIFFER_CONFIG" (ex-message e))))
+         (finally
+           (js-delete js/process.env env-var)
+           (config/reload!)))
+    "PUSH_WHITELIST"
+    "APPROVE_WHITELIST"))
+
+;; Running on defaults would mean an allow-all :push-whitelist.
+(deftest unreadable-differ-config-fails-loudly-test
+  (let [dir (helpers/create-temp-dir "differ-config")]
+    (fs/writeFileSync (path/join dir "broken.edn") "{:push-whitelist {")
+    (fs/writeFileSync (path/join dir "vector.edn") "[:push-whitelist {}]")
+    (are [file]
+         (try
+           (aset js/process.env "DIFFER_CONFIG" (path/join dir file))
+           (config/reload!)
+           false
+           (catch :default _ true)
+           (finally
+             (js-delete js/process.env "DIFFER_CONFIG")
+             (config/reload!)))
+      "missing.edn"
+      "broken.edn"
+      "vector.edn")
+    (helpers/remove-dir dir)))
