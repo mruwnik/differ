@@ -126,11 +126,14 @@
                   :required ["session_id" "comment_id" "author"]}}
 
    {:name "submit_review"
-    :description "Finish your review with an optional summary comment."
+    :description "Finish your review with an optional summary comment, optionally approving the PR."
     :inputSchema {:type "object"
                   :properties {:session_id {:type "string"}
                                :body {:type "string"
                                       :description "Optional review summary comment"}
+                               :event {:type "string"
+                                       :enum ["COMMENT" "APPROVE"]
+                                       :description "COMMENT (default) or APPROVE. APPROVE only works on GitHub PRs in repos listed in the server's :approve-whitelist"}
                                :author {:type "string"}
                                :model {:type "string"
                                        :description "AI model name (e.g., 'Claude Opus 4.5')"}}
@@ -674,7 +677,13 @@
                            :tool tool-name
                            :field display-name
                            :expected expected-type
-                           :actual (get-json-type value)})))))))
+                           :actual (get-json-type value)})))
+        (when-let [allowed (:enum field-schema)]
+          (when (and (some? value) (not (some #{value} allowed)))
+            (throw (ex-info (str display-name " must be one of " (str/join ", " allowed))
+                            {:code invalid-params
+                             :tool tool-name
+                             :field display-name}))))))))
 
 (defn- validate-tool-args
   "Validate arguments for a tool call. Returns the (possibly coerced)
@@ -900,10 +909,10 @@
                    (session-events/emit-comment-unresolved! session-id comment-id author)
                    {:success true}))))))
 
-(defmethod handle-tool "submit_review" [_ {:keys [session-id body author model]}]
+(defmethod handle-tool "submit_review" [_ {:keys [session-id body event author model]}]
   (with-backend session-id
     (fn [backend]
-      (-> (ensure-promise (proto/submit-review! backend {:body body :author author :model model}))
+      (-> (ensure-promise (proto/submit-review! backend {:body body :event event :author author :model model}))
           (.then (fn [result]
                    (session-events/emit-review-submitted! session-id author)
                    result))))))

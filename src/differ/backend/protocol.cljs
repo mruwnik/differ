@@ -117,11 +117,12 @@
 
   (submit-review! [this opts]
     "Submit/publish a review with pending comments.
-     opts: {:body string - optional review summary}
-     Local: no-op (comments are already visible)
-     GitHub: submits pending review comments as COMMENT (not approve/request-changes).
-             If no pending review exists but body is provided, creates a top-level
-             issue comment as a fallback.
+     opts: {:body string - optional review summary
+            :event \"COMMENT\" (default) or \"APPROVE\"}
+     Local: no-op (comments are already visible); rejects APPROVE
+     GitHub: submits the pending review with :event. APPROVE is rejected unless
+             the repo is in :approve-whitelist. Without a pending review, APPROVE
+             creates a new review and a COMMENT body becomes a top-level issue comment.
      Returns promise of {:submitted true} or {:submitted false :reason string}.")
 
   (request-review! [this opts]

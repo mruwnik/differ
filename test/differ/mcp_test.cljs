@@ -451,7 +451,11 @@
 
   (testing "wrong type for boolean field throws error"
     (is (thrown-with-msg? js/Error #"expected boolean but got"
-                          (#'mcp/validate-tool-args "request_review" {:session-id "s1" :draft "true"})))))
+                          (#'mcp/validate-tool-args "request_review" {:session-id "s1" :draft "true"}))))
+
+  (testing "value outside an enum throws error"
+    (is (thrown-with-msg? js/Error #"event must be one of"
+                          (#'mcp/validate-tool-args "submit_review" {:session-id "s1" :event "approve"})))))
 
 (deftest validate-tool-args-coerces-numeric-strings-test
   ;; Some MCP clients (notably the Claude Code parameter encoder)

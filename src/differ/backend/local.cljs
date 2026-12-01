@@ -417,14 +417,16 @@
      (db/unresolve-comment! comment-id)))
 
   (submit-review! [this opts]
-    (js/Promise.resolve
-     (let [{:keys [body author]} opts]
-       (when (seq body)
-         (db/create-comment!
-          {:session-id (proto/session-id this)
-           :text body
-           :author (or author "reviewer")}))
-       {:submitted true})))
+    (if (= "APPROVE" (:event opts))
+      (js/Promise.reject (ex-info "Local sessions have no PR to approve" {:code :invalid-event}))
+      (js/Promise.resolve
+       (let [{:keys [body author]} opts]
+         (when (seq body)
+           (db/create-comment!
+            {:session-id (proto/session-id this)
+             :text body
+             :author (or author "reviewer")}))
+         {:submitted true}))))
 
   (request-review! [_ opts]
     (-> (pr/create-pull-request! {:repo-path repo-path

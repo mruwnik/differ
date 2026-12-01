@@ -4,6 +4,7 @@
   (:require [differ.backend.protocol :as proto]
             [differ.github-api :as gh-api]
             [differ.pull-request :as pr]
+            [differ.push-permissions :as perms]
             [differ.util :as util]
             [clojure.string :as str]
             ["child_process" :as cp]))
@@ -309,6 +310,16 @@
         state
         body
         submittedAt
+      }
+    }
+  }")
+
+(def add-review-mutation
+  "mutation($input: AddPullRequestReviewInput!) {
+    addPullRequestReview(input: $input) {
+      pullRequestReview {
+        id
+        state
       }
     }
   }")
@@ -657,54 +668,68 @@
         (.then (fn [_] {:resolved false}))))
 
   (submit-review! [_ opts]
-    (let [{:keys [body]} opts
-          formatted-body (when body (with-attribution body opts))
-          ;; Only COMMENT supported - no approve/request-changes via this tool
-          gh-event "COMMENT"]
-      ;; First, find any pending reviews authored by the current user
-      (-> (graphql-request token pending-reviews-query
-                           {:owner owner :repo repo :number pr-number})
-          (.then (fn [data]
-                   (let [reviews (get-in data [:repository :pullRequest :reviews :nodes])
-                         my-review (first (filter :viewerDidAuthor reviews))]
-                     (cond
-                       ;; Have a pending review - submit it
-                       my-review
-                       (graphql-request token submit-review-mutation
-                                        {:input (cond-> {:pullRequestReviewId (:id my-review)
-                                                         :event gh-event}
-                                                  formatted-body (assoc :body formatted-body))})
-                       ;; No pending review but have body - create top-level comment
-                       formatted-body
-                       (-> (graphql-request token pr-query {:owner owner :repo repo :number pr-number})
-                           (.then (fn [pr-data]
-                                    (let [pr-node-id (get-in pr-data [:repository :pullRequest :id])]
-                                      (if pr-node-id
-                                        (graphql-request token add-issue-comment-mutation
-                                                         {:input {:subjectId pr-node-id
-                                                                  :body formatted-body}})
-                                        (throw (ex-info "PR not found or inaccessible"
-                                                        {:owner owner :repo repo :pr-number pr-number})))))))
-                       ;; No pending review and no body - nothing to submit
-                       :else
-                       {:submitted false :reason "No pending review and no body provided"}))))
-          (.then (fn [result]
-                   (cond
-                     ;; Already a final result
-                     (contains? result :submitted) result
-                     ;; Submitted a pending review
-                     (get-in result [:submitPullRequestReview :pullRequestReview])
-                     (let [review (get-in result [:submitPullRequestReview :pullRequestReview])]
-                       {:submitted true
-                        :review-id (:id review)
-                        :state (:state review)})
-                     ;; Created a top-level comment
-                     (get-in result [:addComment :commentEdge :node])
-                     {:submitted true
-                      :comment-id (get-in result [:addComment :commentEdge :node :id])}
-                     ;; Unknown result
-                     :else
-                     {:submitted false :reason "Unexpected response"}))))))
+    (let [{:keys [body event] :or {event "COMMENT"}} opts
+          approve? (= event "APPROVE")
+          repo-name (str owner "/" repo)
+          formatted-body (when body (with-attribution body opts))]
+      (if (and approve? (not (perms/approve-allowed? repo-name)))
+        (js/Promise.reject
+         (ex-info (str "Approving PRs on '" repo-name "' is not allowed (see :approve-whitelist in config.edn)")
+                  {:code :permission-denied :repo repo-name}))
+        ;; First, find any pending reviews authored by the current user
+        (-> (graphql-request token pending-reviews-query
+                             {:owner owner :repo repo :number pr-number})
+            (.then (fn [data]
+                     (let [reviews (get-in data [:repository :pullRequest :reviews :nodes])
+                           my-review (first (filter :viewerDidAuthor reviews))]
+                       (cond
+                         ;; Have a pending review - submit it
+                         my-review
+                         (graphql-request token submit-review-mutation
+                                          {:input (cond-> {:pullRequestReviewId (:id my-review)
+                                                           :event event}
+                                                    formatted-body (assoc :body formatted-body))})
+                         ;; No pending review - approve as a new review, or post the body as a top-level comment
+                         (or approve? formatted-body)
+                         (-> (graphql-request token pr-query {:owner owner :repo repo :number pr-number})
+                             (.then (fn [pr-data]
+                                      (let [pr-node-id (get-in pr-data [:repository :pullRequest :id])]
+                                        (cond
+                                          (not pr-node-id)
+                                          (throw (ex-info "PR not found or inaccessible"
+                                                          {:owner owner :repo repo :pr-number pr-number}))
+
+                                          approve?
+                                          (graphql-request token add-review-mutation
+                                                           {:input (cond-> {:pullRequestId pr-node-id
+                                                                            :event event}
+                                                                     formatted-body (assoc :body formatted-body))})
+
+                                          :else
+                                          (graphql-request token add-issue-comment-mutation
+                                                           {:input {:subjectId pr-node-id
+                                                                    :body formatted-body}}))))))
+                         ;; No pending review and no body - nothing to submit
+                         :else
+                         {:submitted false :reason "No pending review and no body provided"}))))
+            (.then (fn [result]
+                     (let [review (or (get-in result [:submitPullRequestReview :pullRequestReview])
+                                      (get-in result [:addPullRequestReview :pullRequestReview]))]
+                       (cond
+                         ;; Already a final result
+                         (contains? result :submitted) result
+                         ;; Submitted or created a review
+                         review
+                         {:submitted true
+                          :review-id (:id review)
+                          :state (:state review)}
+                         ;; Created a top-level comment
+                         (get-in result [:addComment :commentEdge :node])
+                         {:submitted true
+                          :comment-id (get-in result [:addComment :commentEdge :node :id])}
+                         ;; Unknown result
+                         :else
+                         {:submitted false :reason "Unexpected response"}))))))))
 
   (request-review! [this opts]
     (let [pr-url (str "https://github.com/" owner "/" repo "/pull/" pr-number)]
