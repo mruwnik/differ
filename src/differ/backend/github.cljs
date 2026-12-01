@@ -319,6 +319,17 @@
     }
   }")
 
+(def ci-state-query
+  "query($owner: String!, $repo: String!, $number: Int!) {
+    repository(owner: $owner, name: $repo) {
+      pullRequest(number: $number) {
+        commits(last: 1) {
+          nodes { commit { statusCheckRollup { state } } }
+        }
+      }
+    }
+  }")
+
 (def ci-status-query
   "query($owner: String!, $repo: String!, $number: Int!) {
     repository(owner: $owner, name: $repo) {
@@ -788,13 +799,14 @@
                      (format-existing-pr-result (proto/session-id this) pr-url (:state ctx))))))))
 
   (get-ci-status [_]
-    (-> (graphql-request token ci-status-query
-                         {:owner owner :repo repo :number pr-number})
-        (.then (fn [data]
-                 (let [rollup (get-in data [:repository :pullRequest :commits :nodes 0 :commit :statusCheckRollup])
-                       overall-state (some-> (:state rollup) str/lower-case keyword)
+    (let [vars {:owner owner :repo repo :number pr-number}
+          rollup-of #(get-in % [:repository :pullRequest :commits :nodes 0 :commit :statusCheckRollup])
+          state-of #(or (some-> (:state %) str/lower-case keyword) :unknown)]
+      (-> (graphql-request token ci-status-query vars)
+          (.then (fn [data]
+                 (let [rollup (rollup-of data)
                        contexts (get-in rollup [:contexts :nodes] [])]
-                   {:state (or overall-state :unknown)
+                   {:state (state-of rollup)
                     :checks (mapv (fn [ctx]
                                     (if (= (:__typename ctx) "CheckRun")
                                       ;; GitHub Actions check run
@@ -813,7 +825,19 @@
                                        :state (some-> (:state ctx) str/lower-case keyword)
                                        :description (:description ctx)
                                        :url (:targetUrl ctx)}))
-                                  contexts)}))))))
+                                  contexts)})))
+          ;; A token without Checks: read can't see check runs but can see the overall state
+          (.catch (fn [err]
+                    (let [errors (-> err ex-data :original-error ex-data :errors)]
+                      (if-not (and (seq errors)
+                                   (every? #(and (= "FORBIDDEN" (:type %)) (some #{"contexts"} (:path %)))
+                                           errors))
+                        (throw err)
+                        (-> (graphql-request token ci-state-query vars)
+                            (.then (fn [data]
+                                     {:state (state-of (rollup-of data))
+                                      :checks []
+                                      :checks-unavailable (:message (first errors))})))))))))))
 
 ;; Constructor
 

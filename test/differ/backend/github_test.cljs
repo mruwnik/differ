@@ -337,3 +337,64 @@
                       (is (= :head-repo-missing (:code (ex-data error))))
                       (is (nil? pushed))))
              (.finally done))))
+
+;; A token without Checks: read gets a FORBIDDEN error per check-run context,
+;; while the rollup state is still readable.
+(def ^:private contexts-forbidden
+  {:type "FORBIDDEN" :message "Resource not accessible by personal access token"
+   :path ["repository" "pullRequest" "commits" "nodes" 0 "commit" "statusCheckRollup" "contexts" "nodes" 0]})
+
+(defn- ci-status-with
+  "get-ci-status against a fake GitHub answering the full CI query with
+   `contexts-errors` (or an HTTP 502 for :http-502) and the state-only query
+   with `state-errors`.
+   Resolves to {:ci .. :error .. :queries n}."
+  [contexts-errors state-errors]
+  (let [original js/globalThis.fetch
+        queries (atom 0)
+        backend (github/create-github-backend "owner" "repo" 1 "token")
+        rollup (fn [extra] {:repository {:pullRequest {:commits {:nodes [{:commit {:statusCheckRollup (merge {:state "SUCCESS"} extra)}}]}}}})]
+    (set! js/globalThis.fetch
+          (fn [_url opts]
+            (swap! queries inc)
+            (let [query (get (js->clj (js/JSON.parse (.-body opts))) "query")
+                  contexts? (str/includes? query "contexts")
+                  [extra errors] (if contexts? [{:contexts {:nodes [nil]}} contexts-errors] [{} state-errors])]
+              (js/Promise.resolve
+               (if (= :http-502 errors)
+                 #js {:ok false :status 502 :text #(js/Promise.resolve "Bad Gateway")}
+                 (let [body (cond-> {:data (rollup extra)} (seq errors) (assoc :errors errors))]
+                   #js {:ok true :json #(js/Promise.resolve (clj->js body))}))))))
+    (-> (proto/get-ci-status backend)
+        (.then (fn [ci] {:ci ci}) (fn [e] {:error e}))
+        (.then #(assoc % :queries @queries))
+        (.finally #(set! js/globalThis.fetch original)))))
+
+(deftest get-ci-status-without-check-run-access-test
+  (async done
+         (-> (ci-status-with [contexts-forbidden] [])
+             (.then (fn [{:keys [ci queries]}]
+                      (is (= {:state :success :checks []
+                              :checks-unavailable "Resource not accessible by personal access token"}
+                             ci))
+                      (is (= 2 queries))))
+             (.finally done))))
+
+(deftest get-ci-status-propagates-other-errors-test
+  (async done
+         (-> (reduce (fn [p [contexts-errors state-errors queries]]
+                       (-> p
+                           (.then #(ci-status-with contexts-errors state-errors))
+                           (.then (fn [result]
+                                    (is (some? (:error result)) (pr-str contexts-errors state-errors))
+                                    (is (= queries (:queries result)))))))
+                     (js/Promise.resolve nil)
+                     [;; not a refusal of the check-run contexts: no fallback
+                      [[{:message "Something went wrong"}] [] 1]
+                      [[contexts-forbidden {:message "Something went wrong"}] [] 1]
+                      [:http-502 [] 1]
+                      [[(dissoc contexts-forbidden :path)] [] 1]
+                      [[(assoc contexts-forbidden :path ["repository"])] [] 1]
+                      ;; the fallback fails too
+                      [[contexts-forbidden] [{:message "Something went wrong"}] 2]])
+             (.finally done))))
