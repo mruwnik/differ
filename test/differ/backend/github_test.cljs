@@ -5,6 +5,7 @@
             [clojure.string :as str]
             [differ.backend.github :as github]
             [differ.config :as config]
+            [differ.pull-request :as pr]
             [differ.backend.protocol :as proto]))
 
 ;; ============================================================================
@@ -225,3 +226,29 @@
                         (is (= {"pullRequestReviewId" "PRR_pending" "event" "APPROVE"}
                                (dissoc (mutation-input @calls "submitPullRequestReview(") "body")))))
                (.finally done)))))
+
+;; The push goes where the PR's head lives, which for a fork isn't the
+;; session's repo, and is chosen by GitHub, not by the caller's origin.
+(deftest request-review-pushes-to-the-prs-head-repo-test
+  (async done
+         (let [original js/globalThis.fetch
+               original-push pr/push-branch!
+               captured (atom nil)
+               backend (github/create-github-backend "base" "repo" 1 "token")]
+           (set! pr/push-branch! (fn [& args]
+                                   (reset! captured args)
+                                   (js/Promise.resolve {:success true})))
+           (set! js/globalThis.fetch
+                 (fn [_url _opts]
+                   (js/Promise.resolve
+                    #js {:ok true
+                         :json #(js/Promise.resolve
+                                 (clj->js {:data {:repository {:pullRequest {:state "OPEN" :headRefName "feat"
+                                                                             :headRepository {:nameWithOwner "fork/repo"}}}}}))})))
+           (-> (proto/request-review! backend {:repo-path "/some/repo"})
+               (.then (fn [_] (is (= ["/some/repo" "feat" "fork" "repo"] @captured))))
+               (.catch #(is false (str "rejected: " %)))
+               (.finally (fn []
+                           (set! js/globalThis.fetch original)
+                           (set! pr/push-branch! original-push)
+                           (done)))))))

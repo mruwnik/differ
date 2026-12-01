@@ -23,6 +23,10 @@ DB_PATH="$DATA_DIR/review.db"
 # Parse arguments
 while [[ $# -gt 0 ]]; do
     case $1 in
+        --github-pat|--pat-name)
+            echo "$1 was removed: put GitHub tokens in the config file's :github-identities (see README)" >&2
+            exit 1
+            ;;
         --oauth-file)
             OAUTH_FILE="$2"
             shift 2

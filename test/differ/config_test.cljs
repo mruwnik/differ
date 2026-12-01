@@ -1,6 +1,6 @@
 (ns differ.config-test
   "Tests for configuration module."
-  (:require [clojure.test :refer [deftest testing is]]
+  (:require [clojure.test :refer [deftest testing is are]]
             ["fs" :as fs]
             ["path" :as path]
             [differ.config :as config]
@@ -211,3 +211,36 @@
           (js-delete js/process.env "DIFFER_CONFIG")
           (config/reload!)
           (helpers/remove-dir dir))))))
+
+(deftest config-problems-test
+  (are [config problem?]
+       (= problem? (boolean (seq (config/config-problems (merge config/defaults config)))))
+    {}                                                          false
+    {:github-identities [{:repos ["o/*" "*"] :token "t"}]}      false
+    {:github-identities [{:repos "o/*" :token "t"}]}            true
+    {:github-identities [{:repos [] :token "t"}]}               true
+    {:github-identities [{:repos [""] :token "t"}]}             true
+    {:github-identities [{:repos ["o/r"]}]}                     true
+    {:github-identities [{:repos ["o/r"] :token " "}]}          true
+    {:github-identities {:repos ["o/r"] :token "t"}}            true
+    {:approve-whitelist ["o/r" "o/*"]}                          false
+    {:approve-whitelist "*"}                                    true
+    {:approve-whitelist [""]}                                   true
+    {:push-whitelist {"o/*" ["claude/*"]}}                      false
+    {:push-whitelist {"o/*" "claude/*"}}                        true
+    {:push-whitelist ["o/*"]}                                   true))
+
+;; Silently ignoring a deployment's PUSH_WHITELIST would allow every push.
+(deftest removed-env-vars-fail-loudly-test
+  (are [env-var]
+       (try
+         (aset js/process.env env-var "[]")
+         (config/reload!)
+         false
+         (catch :default e
+           (boolean (re-find #"DIFFER_CONFIG" (ex-message e))))
+         (finally
+           (js-delete js/process.env env-var)
+           (config/reload!)))
+    "PUSH_WHITELIST"
+    "APPROVE_WHITELIST"))

@@ -63,6 +63,7 @@
         author { login }
         baseRefName
         headRefName
+        headRepository { nameWithOwner }
         baseRefOid
         headRefOid
         createdAt
@@ -415,6 +416,7 @@
                     :state (str/lower-case (or (:state pr) ""))
                     :base-branch (:baseRefName pr)
                     :head-branch (:headRefName pr)
+                    :head-repo (get-in pr [:headRepository :nameWithOwner])
                     :base-sha (:baseRefOid pr)
                     :head-sha (:headRefOid pr)
                     :created-at (:createdAt pr)
@@ -738,7 +740,8 @@
 
                      ;; PR is open - push if repo-path provided, then return existing
                      (:repo-path opts)
-                     (-> (pr/push-branch! (:repo-path opts) (:head-branch ctx) owner repo)
+                     (-> (let [[head-owner head-repo] (str/split (or (:head-repo ctx) (str owner "/" repo)) #"/" 2)]
+                           (pr/push-branch! (:repo-path opts) (:head-branch ctx) head-owner head-repo))
                          (.then (fn [push-result]
                                   (when-not (:success push-result)
                                     (throw (ex-info (str "Push failed: " (:error push-result))

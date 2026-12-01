@@ -20,6 +20,7 @@
             [differ.watcher-test]
             [differ.push-permissions-test]
             [differ.pull-request-test]
+            [differ.pull-request-push-test]
             [differ.sse-test]
             [differ.event-stream-test]
             [differ.github-api-test]

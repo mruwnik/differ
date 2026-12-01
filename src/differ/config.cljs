@@ -70,8 +70,12 @@
 
 (defn- read-config-file []
   (try
-    (-> (fs/readFileSync (config-path) "utf8")
-        edn/read-string)
+    (let [file (config-path)
+          config (edn/read-string (fs/readFileSync file "utf8"))]
+      (when (and (seq (:github-identities config))
+                 (pos? (bit-and (.-mode (fs/statSync file)) 8r077)))
+        (js/console.warn file "holds GitHub tokens but is readable by other users; chmod 600 it"))
+      config)
     (catch :default e
       (js/console.warn "Failed to read config.edn:" (.-message e))
       {})))
@@ -167,6 +171,30 @@
 
       :else config)))
 
+(defn- patterns? [v]
+  (and (sequential? v) (every? #(and (string? %) (not (str/blank? %))) v)))
+
+(defn config-problems
+  "Descriptions of malformed GitHub settings; empty when they're fine.
+   A bare string where a vector belongs would otherwise be matched
+   character by character, and \"*\" matches every repo."
+  [{:keys [github-identities approve-whitelist push-whitelist]}]
+  (cond-> []
+    (not (and (sequential? github-identities)
+              (every? #(and (map? %)
+                            (seq (:repos %)) (patterns? (:repos %))
+                            (string? (:token %)) (not (str/blank? (:token %))))
+                      github-identities)))
+    (conj ":github-identities must be a vector of {:repos [\"owner/repo\" ...] :token \"...\"}")
+
+    (not (patterns? approve-whitelist))
+    (conj ":approve-whitelist must be a vector of repo patterns")
+
+    (not (and (map? push-whitelist)
+              (every? (fn [[repo branches]] (and (string? repo) (seq branches) (patterns? branches)))
+                      push-whitelist)))
+    (conj ":push-whitelist must be a map of repo pattern to a vector of branch patterns")))
+
 (defn get-config
   "Get merged configuration (defaults + config.edn + env vars).
    Environment variables override file config for secrets.
@@ -175,10 +203,19 @@
   (if-let [cached @config-cache]
     cached
     (let [env-file (load-env-file)
+          ;; Ignoring a deployment's PUSH_WHITELIST would silently allow every push
+          removed (filter #(get-env env-file %) ["PUSH_WHITELIST" "APPROVE_WHITELIST"])
           merged (-> defaults
                      (merge (read-config-file))
                      (merge-github-from-env env-file)
-                     (merge-auth-from-env env-file))]
+                     (merge-auth-from-env env-file))
+          problems (config-problems merged)]
+      (when (seq removed)
+        (throw (ex-info (str (str/join ", " removed) " no longer exist: set them in the EDN config file"
+                             " (resources/config.edn, or the file DIFFER_CONFIG names)")
+                        {:removed removed})))
+      (when (seq problems)
+        (throw (ex-info (str "Invalid config: " (str/join "; " problems)) {:problems problems})))
       (reset! config-cache merged)
       merged)))
 
