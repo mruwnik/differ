@@ -62,23 +62,26 @@
 
 (defonce ^:private config-cache (atom nil))
 
-(defn- config-path []
+(defn- read-config-file
+  "The EDN map in the DIFFER_CONFIG file, or resources/config.edn when that's
+   unset; nil when the default file doesn't exist. Any other failure throws:
+   running on the defaults would mean an allow-all :push-whitelist."
+  []
   ;; NOTE: Uses js/__dirname which requires Node.js CommonJS mode.
   ;; If switching to ES modules, use import.meta.url instead.
-  (or (not-empty (aget js/process.env "DIFFER_CONFIG"))
-      (path/join (path/dirname js/__dirname) "resources" "config.edn")))
-
-(defn- read-config-file []
-  (try
-    (let [file (config-path)
-          config (edn/read-string (fs/readFileSync file "utf8"))]
-      (when (and (seq (:github-identities config))
-                 (pos? (bit-and (.-mode (fs/statSync file)) 8r077)))
-        (js/console.warn file "holds GitHub tokens but is readable by other users; chmod 600 it"))
-      config)
-    (catch :default e
-      (js/console.warn "Failed to read config.edn:" (.-message e))
-      {})))
+  (let [explicit (not-empty (aget js/process.env "DIFFER_CONFIG"))
+        file (or explicit (path/join (path/dirname js/__dirname) "resources" "config.edn"))]
+    (when (or explicit (fs/existsSync file))
+      (let [config (try
+                     (edn/read-string (fs/readFileSync file "utf8"))
+                     (catch :default e
+                       (throw (ex-info (str "Can't read config " file ": " (ex-message e)) {:file file}))))]
+        (when-not (map? config)
+          (throw (ex-info (str "Config " file " must hold an EDN map") {:file file})))
+        (when (and (seq (:github-identities config))
+                   (pos? (bit-and (.-mode (fs/statSync file)) 8r077)))
+          (js/console.warn file "holds GitHub tokens but is readable by other users; chmod 600 it"))
+        config))))
 
 (defn- env-var
   "Get environment variable value, returns nil if not set or empty."

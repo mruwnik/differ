@@ -228,27 +228,54 @@
                (.finally done)))))
 
 ;; The push goes where the PR's head lives, which for a fork isn't the
-;; session's repo, and is chosen by GitHub, not by the caller's origin.
+;; session's repo, and is chosen by GitHub, not by the caller's origin. It's
+;; still subject to the push whitelist.
+(defn- request-review-pushing!
+  "request-review! on an open PR whose head is `head-repo`/`head-branch`, with
+   `whitelist` as :push-whitelist. Resolves to {:pushed args-or-nil :error e}."
+  [whitelist head-repo head-branch]
+  (let [original js/globalThis.fetch
+        original-push pr/push-branch!
+        original-get-value config/get-value
+        pushed (atom nil)
+        backend (github/create-github-backend "base" "repo" 1 "token")]
+    (set! pr/push-branch! (fn [& args] (reset! pushed args) (js/Promise.resolve {:success true})))
+    (set! config/get-value #(get {:push-whitelist whitelist} %))
+    (set! js/globalThis.fetch
+          (fn [_url _opts]
+            (js/Promise.resolve
+             #js {:ok true
+                  :json #(js/Promise.resolve
+                          (clj->js {:data {:repository {:pullRequest {:state "OPEN" :headRefName head-branch
+                                                                      :headRepository (when head-repo {:nameWithOwner head-repo})}}}}))})))
+    (-> (proto/request-review! backend {:repo-path "/some/repo"})
+        (.then (fn [_] {:pushed @pushed}) (fn [e] {:pushed @pushed :error e}))
+        (.finally (fn []
+                    (set! js/globalThis.fetch original)
+                    (set! pr/push-branch! original-push)
+                    (set! config/get-value original-get-value))))))
+
 (deftest request-review-pushes-to-the-prs-head-repo-test
   (async done
-         (let [original js/globalThis.fetch
-               original-push pr/push-branch!
-               captured (atom nil)
-               backend (github/create-github-backend "base" "repo" 1 "token")]
-           (set! pr/push-branch! (fn [& args]
-                                   (reset! captured args)
-                                   (js/Promise.resolve {:success true})))
-           (set! js/globalThis.fetch
-                 (fn [_url _opts]
-                   (js/Promise.resolve
-                    #js {:ok true
-                         :json #(js/Promise.resolve
-                                 (clj->js {:data {:repository {:pullRequest {:state "OPEN" :headRefName "feat"
-                                                                             :headRepository {:nameWithOwner "fork/repo"}}}}}))})))
-           (-> (proto/request-review! backend {:repo-path "/some/repo"})
-               (.then (fn [_] (is (= ["/some/repo" "feat" "fork" "repo"] @captured))))
-               (.catch #(is false (str "rejected: " %)))
-               (.finally (fn []
-                           (set! js/globalThis.fetch original)
-                           (set! pr/push-branch! original-push)
-                           (done)))))))
+         (-> (request-review-pushing! {} "fork/repo" "feat")
+             (.then (fn [{:keys [pushed error]}]
+                      (is (nil? error))
+                      (is (= ["/some/repo" "feat" "fork" "repo"] pushed))))
+             (.finally done))))
+
+(deftest request-review-push-respects-push-whitelist-test
+  (async done
+         (-> (request-review-pushing! {"*" ["claude/*"]} "fork/repo" "release")
+             (.then (fn [{:keys [pushed error]}]
+                      (is (= :permission-denied (:code (ex-data error))))
+                      (is (nil? pushed))))
+             (.finally done))))
+
+;; Pushing to the base repo instead would create a branch the author never pushed there.
+(deftest request-review-refuses-push-when-head-repo-is-gone-test
+  (async done
+         (-> (request-review-pushing! {} nil "feat")
+             (.then (fn [{:keys [pushed error]}]
+                      (is (= :head-repo-missing (:code (ex-data error))))
+                      (is (nil? pushed))))
+             (.finally done))))

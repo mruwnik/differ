@@ -740,13 +740,25 @@
 
                      ;; PR is open - push if repo-path provided, then return existing
                      (:repo-path opts)
-                     (-> (let [[head-owner head-repo] (str/split (or (:head-repo ctx) (str owner "/" repo)) #"/" 2)]
-                           (pr/push-branch! (:repo-path opts) (:head-branch ctx) head-owner head-repo))
-                         (.then (fn [push-result]
-                                  (when-not (:success push-result)
-                                    (throw (ex-info (str "Push failed: " (:error push-result))
-                                                    {:code :push-failed})))
-                                  (format-existing-pr-result (proto/session-id this) pr-url (:state ctx)))))
+                     (let [{:keys [head-repo head-branch]} ctx
+                           permission (when head-repo (perms/check-permission head-repo head-branch))]
+                       (cond
+                         ;; Pushing to the base repo instead would create a branch nobody pushed there
+                         (not head-repo)
+                         (throw (ex-info "The PR's head repository no longer exists, so there's nowhere to push"
+                                         {:code :head-repo-missing}))
+
+                         (not (:allowed permission))
+                         (throw (ex-info (:reason permission) {:code :permission-denied}))
+
+                         :else
+                         (-> (let [[head-owner head-name] (str/split head-repo #"/" 2)]
+                               (pr/push-branch! (:repo-path opts) head-branch head-owner head-name))
+                             (.then (fn [push-result]
+                                      (when-not (:success push-result)
+                                        (throw (ex-info (str "Push failed: " (:error push-result))
+                                                        {:code :push-failed})))
+                                      (format-existing-pr-result (proto/session-id this) pr-url (:state ctx)))))))
 
                      ;; PR is open, no repo-path - just return existing
                      :else

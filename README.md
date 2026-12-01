@@ -413,7 +413,7 @@ Edit `resources/config.edn` to customize settings, or point `DIFFER_CONFIG` at a
 
 ### Push Whitelist
 
-The pushes `request_review` makes when it creates a new PR can be restricted via a whitelist in `config.edn` (pushing further commits to an already open PR of a GitHub session is not checked):
+The pushes `request_review` makes, both when it creates a new PR and when it pushes further commits to an open one, can be restricted via a whitelist in `config.edn`:
 
 ```edn
 {:push-whitelist {"owner/repo" ["feature/*" "fix/*"]
@@ -446,7 +446,7 @@ GitHub PR sessions and `request_review` need a GitHub token. Either create a Git
 
 The first entry whose `:repos` match (same wildcards as the whitelists, case-insensitive) supplies the only token used for that repo: every GitHub API call, so comments, reviews and approvals post as that token's account, and `git push`, which then goes to that repo's GitHub URL from a scratch repository, so no hooks or config from your checkout run while the token is in use. If the token fails, nothing falls back to another one. Repos matching no entry use the web UI tokens, and push to `origin` with git's own credentials. A catch-all `{:repos ["*"] ...}` entry therefore disables the web UI tokens.
 
-Keep tokens out of the git-tracked `resources/config.edn`: put them in a file outside the checkout, readable only by the user running differ (`chmod 600`), and point `DIFFER_CONFIG` at it. differ warns at startup when a file holding `:github-identities` is readable by others, and refuses to start on a malformed `:github-identities`, `:approve-whitelist` or `:push-whitelist`, or when the removed `PUSH_WHITELIST` / `APPROVE_WHITELIST` variables are set.
+Keep tokens out of the git-tracked `resources/config.edn`: put them in a file outside the checkout, readable only by the user running differ (`chmod 600`), and point `DIFFER_CONFIG` at it. differ warns at startup when a file holding `:github-identities` is readable by others. It refuses to start when the config file can't be read or isn't an EDN map (a missing default `resources/config.edn` is fine), on a malformed `:github-identities`, `:approve-whitelist` or `:push-whitelist`, or when the removed `PUSH_WHITELIST` / `APPROVE_WHITELIST` variables are set.
 
 ### Environment variables
 

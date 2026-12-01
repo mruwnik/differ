@@ -244,3 +244,22 @@
            (config/reload!)))
     "PUSH_WHITELIST"
     "APPROVE_WHITELIST"))
+
+;; Running on defaults would mean an allow-all :push-whitelist.
+(deftest unreadable-differ-config-fails-loudly-test
+  (let [dir (helpers/create-temp-dir "differ-config")]
+    (fs/writeFileSync (path/join dir "broken.edn") "{:push-whitelist {")
+    (fs/writeFileSync (path/join dir "vector.edn") "[:push-whitelist {}]")
+    (are [file]
+         (try
+           (aset js/process.env "DIFFER_CONFIG" (path/join dir file))
+           (config/reload!)
+           false
+           (catch :default _ true)
+           (finally
+             (js-delete js/process.env "DIFFER_CONFIG")
+             (config/reload!)))
+      "missing.edn"
+      "broken.edn"
+      "vector.edn")
+    (helpers/remove-dir dir)))
