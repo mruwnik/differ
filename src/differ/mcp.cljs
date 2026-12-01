@@ -133,7 +133,9 @@
                                       :description "Optional review summary comment"}
                                :event {:type "string"
                                        :enum ["COMMENT" "APPROVE"]
-                                       :description "COMMENT (default) or APPROVE. APPROVE only works on GitHub PRs in repos listed in the server's :approve-whitelist"}
+                                       :description "COMMENT (default) or APPROVE. APPROVE only works on GitHub PRs in repos listed in the server's :approve-whitelist, and is refused while you have a pending review"}
+                               :commit_sha {:type "string"
+                                            :description "Required for APPROVE: the head commit SHA you reviewed. The approval is pinned to it, so later pushes show as unreviewed"}
                                :author {:type "string"}
                                :model {:type "string"
                                        :description "AI model name (e.g., 'Claude Opus 4.5')"}}
@@ -909,10 +911,11 @@
                    (session-events/emit-comment-unresolved! session-id comment-id author)
                    {:success true}))))))
 
-(defmethod handle-tool "submit_review" [_ {:keys [session-id body event author model]}]
+(defmethod handle-tool "submit_review" [_ {:keys [session-id body event commit-sha author model]}]
   (with-backend session-id
     (fn [backend]
-      (-> (ensure-promise (proto/submit-review! backend {:body body :event event :author author :model model}))
+      (-> (ensure-promise (proto/submit-review! backend {:body body :event event :commit-sha commit-sha
+                                                         :author author :model model}))
           (.then (fn [result]
                    (session-events/emit-review-submitted! session-id author)
                    result))))))

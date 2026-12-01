@@ -118,11 +118,14 @@
   (submit-review! [this opts]
     "Submit/publish a review with pending comments.
      opts: {:body string - optional review summary
-            :event \"COMMENT\" (default) or \"APPROVE\"}
+            :event \"COMMENT\" (default) or \"APPROVE\"
+            :commit-sha string - required for APPROVE; the reviewed head the approval is pinned to}
      Local: no-op (comments are already visible); rejects APPROVE
      GitHub: submits the pending review with :event. APPROVE is rejected unless
-             the repo is in :approve-whitelist. Without a pending review, APPROVE
-             creates a new review and a COMMENT body becomes a top-level issue comment.
+             the repo is in :approve-whitelist, and while a pending review exists
+             (it may be someone else's draft on a shared token). Without a pending
+             review, APPROVE creates a new review and a COMMENT body becomes a
+             top-level issue comment.
      Returns promise of {:submitted true} or {:submitted false :reason string}.")
 
   (request-review! [this opts]

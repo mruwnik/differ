@@ -179,49 +179,72 @@
       (swap! calls conj {:query query :variables variables})
       (js/Promise.resolve #js {:ok true :json #(js/Promise.resolve (clj->js {:data data}))}))))
 
-(defn- approve!
-  "Approve owner/repo#1 with `whitelist` configured, fetch stubbed by
+(defn- submit!
+  "submit-review! on owner/repo#1 with `whitelist` configured, fetch stubbed by
    `fake-fetch`. Resolves to {:result ..} or {:error ..}."
-  [whitelist fake-fetch]
+  [whitelist fake-fetch opts]
   (let [original js/globalThis.fetch
         backend (github/create-github-backend "owner" "repo" 1 "token")]
     (set! js/globalThis.fetch fake-fetch)
     (-> (js/Promise.resolve nil)
         (.then (fn [_] (with-redefs [config/get-value #(get {:approve-whitelist whitelist} %)]
-                         (proto/submit-review! backend {:body "LGTM" :event "APPROVE"}))))
+                         (proto/submit-review! backend opts))))
         (.then (fn [r] {:result r}) (fn [e] {:error e}))
         (.finally #(set! js/globalThis.fetch original)))))
+
+(def ^:private approve-opts {:body "LGTM" :event "APPROVE" :commit-sha "abc123"})
 
 (defn- mutation-input [calls mutation]
   (some #(when (str/includes? (:query %) mutation) (get-in % [:variables "input"])) calls))
 
+(defn- mutations [calls]
+  (filter #(str/starts-with? (:query %) "mutation") calls))
+
 (deftest submit-review-approve-denied-for-unlisted-repo-test
   (async done
          (let [calls (atom [])]
-           (-> (approve! ["owner/other"] (fake-github calls nil))
+           (-> (submit! ["owner/other"] (fake-github calls nil) approve-opts)
                (.then (fn [{:keys [error]}]
                         (is (= :permission-denied (:code (ex-data error))))
                         (is (empty? @calls))))
                (.finally done)))))
 
-(deftest submit-review-approve-without-pending-review-test
+(deftest submit-review-approve-requires-commit-sha-test
   (async done
          (let [calls (atom [])]
-           (-> (approve! ["owner/*"] (fake-github calls nil))
+           (-> (submit! ["owner/repo"] (fake-github calls nil) (dissoc approve-opts :commit-sha))
+               (.then (fn [{:keys [error]}]
+                        (is (= :invalid-params (:code (ex-data error))))
+                        (is (empty? @calls))))
+               (.finally done)))))
+
+(deftest submit-review-approve-creates-review-pinned-to-commit-test
+  (async done
+         (let [calls (atom [])]
+           (-> (submit! ["owner/*"] (fake-github calls nil) approve-opts)
                (.then (fn [{:keys [result]}]
                         (is (= {:submitted true :review-id "PRR_new" :state "APPROVED"} result))
                         (let [input (mutation-input @calls "addPullRequestReview(")]
-                          (is (= "APPROVE" (get input "event")))
-                          (is (= "PR_1" (get input "pullRequestId")))
+                          (is (= ["APPROVE" "PR_1" "abc123"]
+                                 (map input ["event" "pullRequestId" "commitOID"])))
                           (is (str/starts-with? (get input "body") "LGTM")))))
                (.finally done)))))
 
-(deftest submit-review-approve-submits-pending-review-test
+;; The token may be shared, so a pending review can be someone else's draft.
+(deftest submit-review-approve-refuses-with-pending-review-test
   (async done
          (let [calls (atom [])]
-           (-> (approve! ["owner/repo"] (fake-github calls "PRR_pending"))
-               (.then (fn [{:keys [result]}]
-                        (is (= {:submitted true :review-id "PRR_pending" :state "APPROVED"} result))
-                        (is (= {"pullRequestReviewId" "PRR_pending" "event" "APPROVE"}
-                               (dissoc (mutation-input @calls "submitPullRequestReview(") "body")))))
+           (-> (submit! ["owner/repo"] (fake-github calls "PRR_pending") approve-opts)
+               (.then (fn [{:keys [error]}]
+                        (is (= :pending-review (:code (ex-data error))))
+                        (is (empty? (mutations @calls)))))
+               (.finally done)))))
+
+;; The MCP handler passes :event nil when the caller omits it.
+(deftest submit-review-without-event-submits-pending-as-comment-test
+  (async done
+         (let [calls (atom [])]
+           (-> (submit! [] (fake-github calls "PRR_pending") {:body "nits" :event nil})
+               (.then (fn [_]
+                        (is (= "COMMENT" (get (mutation-input @calls "submitPullRequestReview(") "event")))))
                (.finally done)))))
