@@ -359,13 +359,12 @@
             (swap! queries inc)
             (let [query (get (js->clj (js/JSON.parse (.-body opts))) "query")
                   contexts? (str/includes? query "contexts")
-                  body (if contexts?
-                         (cond-> {:data (rollup {:contexts {:nodes [nil]}})} (seq contexts-errors) (assoc :errors contexts-errors))
-                         (cond-> {:data (rollup {})} (seq state-errors) (assoc :errors state-errors)))]
+                  [extra errors] (if contexts? [{:contexts {:nodes [nil]}} contexts-errors] [{} state-errors])]
               (js/Promise.resolve
-               (if (and contexts? (= :http-502 contexts-errors))
+               (if (= :http-502 errors)
                  #js {:ok false :status 502 :text #(js/Promise.resolve "Bad Gateway")}
-                 #js {:ok true :json #(js/Promise.resolve (clj->js body))})))))
+                 (let [body (cond-> {:data (rollup extra)} (seq errors) (assoc :errors errors))]
+                   #js {:ok true :json #(js/Promise.resolve (clj->js body))}))))))
     (-> (proto/get-ci-status backend)
         (.then (fn [ci] {:ci ci}) (fn [e] {:error e}))
         (.then #(assoc % :queries @queries))
