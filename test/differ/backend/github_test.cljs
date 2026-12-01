@@ -156,12 +156,17 @@
 ;; submit-review! APPROVE tests (fetch stubbed)
 ;; ============================================================================
 
+(def ^:private head-sha "0123456789abcdef0123456789abcdef01234567")
+
 (defn- fake-github
   "A fetch stub answering the GraphQL calls submit-review! makes, recording
-   each {:query :variables} in `calls`."
+   each {:query :variables} in `calls`. Like GitHub, it rejects a review
+   event outside the enum, null included."
   [calls pending-review-id]
   (fn [_url opts]
     (let [{:strs [query variables]} (js->clj (js/JSON.parse (.-body opts)))
+          event (get-in variables ["input" "event"])
+          review-mutation? (some #(str/includes? query %) ["submitPullRequestReview(" "addPullRequestReview("])
           data (cond
                  (str/includes? query "submitPullRequestReview(")
                  {:submitPullRequestReview {:pullRequestReview {:id pending-review-id :state "APPROVED"}}}
@@ -175,9 +180,12 @@
                                                                 [])}}}}
 
                  :else
-                 {:repository {:pullRequest {:id "PR_1"}}})]
+                 {:repository {:pullRequest {:id "PR_1" :headRefOid head-sha}}})
+          body (if (and review-mutation? (not (#{"COMMENT" "APPROVE" "REQUEST_CHANGES"} event)))
+                 {:errors [{:message (str "Expected type PullRequestReviewEvent, got " (pr-str event))}]}
+                 {:data data})]
       (swap! calls conj {:query query :variables variables})
-      (js/Promise.resolve #js {:ok true :json #(js/Promise.resolve (clj->js {:data data}))}))))
+      (js/Promise.resolve #js {:ok true :json #(js/Promise.resolve (clj->js body))}))))
 
 (defn- submit!
   "submit-review! on owner/repo#1 with `whitelist` configured, fetch stubbed by
@@ -192,7 +200,7 @@
         (.then (fn [r] {:result r}) (fn [e] {:error e}))
         (.finally #(set! js/globalThis.fetch original)))))
 
-(def ^:private approve-opts {:body "LGTM" :event "APPROVE" :commit-sha "abc123"})
+(def ^:private approve-opts {:body "LGTM" :event "APPROVE" :commit-sha head-sha})
 
 (defn- mutation-input [calls mutation]
   (some #(when (str/includes? (:query %) mutation) (get-in % [:variables "input"])) calls))
@@ -209,13 +217,40 @@
                         (is (empty? @calls))))
                (.finally done)))))
 
-(deftest submit-review-approve-requires-commit-sha-test
+(deftest submit-review-approve-requires-full-commit-sha-test
+  (async done
+         (-> (reduce (fn [p commit-sha]
+                       (let [calls (atom [])]
+                         (-> p
+                             (.then #(submit! ["owner/repo"] (fake-github calls nil)
+                                              (assoc approve-opts :commit-sha commit-sha)))
+                             (.then (fn [{:keys [error]}]
+                                      (is (= :invalid-params (:code (ex-data error))) (pr-str commit-sha))
+                                      (is (empty? @calls)))))))
+                     (js/Promise.resolve nil)
+                     [nil "" "abc123" (str head-sha "0") "z123456789abcdef0123456789abcdef01234567"])
+             (.finally done))))
+
+;; commitOID alone doesn't stop an approval counting toward merge once the
+;; PR moves on, unless the repo dismisses stale approvals.
+(deftest submit-review-approve-refuses-stale-head-test
   (async done
          (let [calls (atom [])]
-           (-> (submit! ["owner/repo"] (fake-github calls nil) (dissoc approve-opts :commit-sha))
+           (-> (submit! ["owner/repo"] (fake-github calls nil)
+                        (assoc approve-opts :commit-sha "fedcba9876543210fedcba9876543210fedcba98"))
                (.then (fn [{:keys [error]}]
-                        (is (= :invalid-params (:code (ex-data error))))
-                        (is (empty? @calls))))
+                        (is (= :stale-head (:code (ex-data error))))
+                        (is (= head-sha (:head (ex-data error))))
+                        (is (empty? (mutations @calls)))))
+               (.finally done)))))
+
+(deftest submit-review-approve-accepts-uppercase-sha-test
+  (async done
+         (let [calls (atom [])]
+           (-> (submit! ["owner/repo"] (fake-github calls nil)
+                        (assoc approve-opts :commit-sha (str/upper-case head-sha)))
+               (.then (fn [{:keys [result]}]
+                        (is (= "APPROVED" (:state result)))))
                (.finally done)))))
 
 (deftest submit-review-approve-creates-review-pinned-to-commit-test
@@ -225,7 +260,7 @@
                (.then (fn [{:keys [result]}]
                         (is (= {:submitted true :review-id "PRR_new" :state "APPROVED"} result))
                         (let [input (mutation-input @calls "addPullRequestReview(")]
-                          (is (= ["APPROVE" "PR_1" "abc123"]
+                          (is (= ["APPROVE" "PR_1" head-sha]
                                  (map input ["event" "pullRequestId" "commitOID"])))
                           (is (str/starts-with? (get input "body") "LGTM")))))
                (.finally done)))))

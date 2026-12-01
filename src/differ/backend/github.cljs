@@ -676,12 +676,12 @@
       (cond
         (and approve? (not (perms/approve-allowed? repo-name)))
         (js/Promise.reject
-         (ex-info (str "Approving PRs on '" repo-name "' is not allowed (see :approve-whitelist in config.edn)")
+         (ex-info (str "Approving PRs on '" repo-name "' is not allowed by the server's :approve-whitelist")
                   {:code :permission-denied :repo repo-name}))
 
-        (and approve? (not commit-sha))
+        (and approve? (not (re-matches #"(?i)[0-9a-f]{40}" (str commit-sha))))
         (js/Promise.reject
-         (ex-info "APPROVE needs commit_sha: the head commit you reviewed"
+         (ex-info "APPROVE needs commit_sha: the full 40-character SHA of the head commit you reviewed"
                   {:code :invalid-params}))
 
         :else
@@ -709,11 +709,17 @@
                          (or approve? formatted-body)
                          (-> (graphql-request token pr-query {:owner owner :repo repo :number pr-number})
                              (.then (fn [pr-data]
-                                      (let [pr-node-id (get-in pr-data [:repository :pullRequest :id])]
+                                      (let [{pr-node-id :id head :headRefOid} (get-in pr-data [:repository :pullRequest])]
                                         (cond
                                           (not pr-node-id)
                                           (throw (ex-info "PR not found or inaccessible"
                                                           {:owner owner :repo repo :pr-number pr-number}))
+
+                                          ;; Without "dismiss stale approvals", an approval of an older commit still counts
+                                          (and approve? (not= (str/lower-case commit-sha) (str/lower-case head)))
+                                          (throw (ex-info (str "Refusing to APPROVE: the PR head is now " head
+                                                               ", not the reviewed " commit-sha)
+                                                          {:code :stale-head :head head}))
 
                                           approve?
                                           (graphql-request token add-review-mutation

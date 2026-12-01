@@ -133,9 +133,9 @@
                                       :description "Optional review summary comment"}
                                :event {:type "string"
                                        :enum ["COMMENT" "APPROVE"]
-                                       :description "COMMENT (default) or APPROVE. APPROVE only works on GitHub PRs in repos listed in the server's :approve-whitelist, and is refused while you have a pending review"}
+                                       :description "COMMENT (default) or APPROVE. APPROVE only works on GitHub PRs in repos listed in the server's :approve-whitelist. It is refused while you have a pending review, so after inline comments submit COMMENT first, then APPROVE"}
                                :commit_sha {:type "string"
-                                            :description "Required for APPROVE: the head commit SHA you reviewed. The approval is pinned to it, so later pushes show as unreviewed"}
+                                            :description "Required for APPROVE: the full SHA of the head commit you reviewed. Refused if the PR head has moved since"}
                                :author {:type "string"}
                                :model {:type "string"
                                        :description "AI model name (e.g., 'Claude Opus 4.5')"}}
