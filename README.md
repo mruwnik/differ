@@ -288,7 +288,7 @@ while True:
 - `DIFFER_GITHUB_POLL_INTERVAL_MS` (default 30000) — GitHub poller interval
 - `DIFFER_GITHUB_POLLER_GRACE_MS` (default 300000) — grace period before the poller stops
 
-Events are kept in an in-memory ring buffer per scope and are lost on differ restart. Agents that reconnect after a restart should reconcile state (call `list_github_prs` / `get_review_state`) and then resume watching from the new `next_seq`.
+Events are kept in an in-memory ring buffer per scope and are lost on differ restart. Seqs start from the clock, so they keep increasing across restarts: a `since_seq` from before a restart still returns every event since. Events from before the restart are gone, so an agent that may have missed some should reconcile state (call `list_github_prs` / `get_review_state`).
 
 **Duplicate event story (github + session scopes).** When a GitHub PR has an associated differ session, mutating MCP calls (`add_comment`, `resolve_comment`, `unresolve_comment`, `register_files`, `unregister_files`, `submit_review`) will surface on BOTH scopes:
 

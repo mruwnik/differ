@@ -9,17 +9,29 @@
   {:before (fn [] (es/reset-for-tests!))
    :after  (fn [] (es/reset-for-tests!))})
 
+;; A restart (or a reclaimed scope) starts the scope afresh. A caller's since-seq
+;; from before must not hide the new events.
+(deftest seqs-keep-increasing-when-a-scope-starts-afresh-test
+  (es/append-events! "scope/r" [{:event-type :x} {:event-type :x}])
+  (let [last-seen (dec (:next-seq (es/get-scope-state "scope/r")))
+        ms (js/Date.now)]
+    (es/reset-for-tests!)
+    ;; restarts take longer than a millisecond
+    (while (= ms (js/Date.now)))
+    (es/append-events! "scope/r" [{:event-type :y}])
+    (is (= [:y] (map :event-type (es/events-since "scope/r" last-seen 50))))))
+
 ;; ============================================================================
 ;; Ring buffer tests
 ;; ============================================================================
 
 (deftest append-events-assigns-monotonic-seqs-test
-  (testing "first append starts seq at 1 and increments per event"
-    (es/append-events! "scope/a" [{:event-type :x :n 1}
-                                  {:event-type :x :n 2}])
-    (let [state (es/get-scope-state "scope/a")]
-      (is (= [1 2] (mapv :seq (:events state))))
-      (is (= 3 (:next-seq state))))))
+  (testing "seqs increase by one per event"
+    (let [[s1] (es/append-events! "scope/a" [{:event-type :x :n 1}
+                                             {:event-type :x :n 2}])
+          state (es/get-scope-state "scope/a")]
+      (is (= [s1 (+ s1 1)] (mapv :seq (:events state))))
+      (is (= (+ s1 2) (:next-seq state))))))
 
 (deftest append-events-assigns-received-at-and-scope-test
   (testing "every appended event has an ISO-8601 :received-at and :scope"
@@ -32,24 +44,22 @@
 (deftest append-events-trims-to-buffer-size-test
   (testing "ring buffer drops oldest events once capacity is exceeded"
     (with-redefs [config/event-buffer-size (fn [] 3)]
-      (es/append-events! "p" [{:n 1} {:n 2} {:n 3}])
-      (es/append-events! "p" [{:n 4} {:n 5}])
-      (let [state (es/get-scope-state "p")
-            seqs (mapv :seq (:events state))]
-        (is (= [3 4 5] seqs))
-        (is (= 6 (:next-seq state)))))))
+      (let [[s1] (es/append-events! "p" [{:n 1} {:n 2} {:n 3}])
+            _ (es/append-events! "p" [{:n 4} {:n 5}])
+            state (es/get-scope-state "p")]
+        (is (= [(+ s1 2) (+ s1 3) (+ s1 4)] (mapv :seq (:events state))))
+        (is (= (+ s1 5) (:next-seq state)))))))
 
 (deftest events-since-filters-by-seq-test
   (testing "events-since returns only events with :seq > since-seq"
-    (es/append-events! "p" [{:n 1} {:n 2} {:n 3}])
-    (let [result (es/events-since "p" 1 50)]
-      (is (= [2 3] (mapv :seq result))))))
+    (let [[s1 s2 s3] (es/append-events! "p" [{:n 1} {:n 2} {:n 3}])]
+      (is (= [s2 s3] (mapv :seq (es/events-since "p" s1 50)))))))
 
 (deftest events-since-returns-empty-when-caught-up-test
   (testing "events-since returns [] when since-seq >= last seq"
-    (es/append-events! "p" [{:n 1}])
-    (is (= [] (es/events-since "p" 1 50)))
-    (is (= [] (es/events-since "p" 99 50)))))
+    (let [[s1] (es/append-events! "p" [{:n 1}])]
+      (is (= [] (es/events-since "p" s1 50)))
+      (is (= [] (es/events-since "p" (+ s1 98) 50))))))
 
 (deftest events-since-respects-max-events-test
   (testing "events-since limits results to max-events"
@@ -59,10 +69,9 @@
 (deftest events-since-handles-fell-off-tail-test
   (testing "when since-seq < oldest-buffered, returns from oldest available"
     (with-redefs [config/event-buffer-size (fn [] 3)]
-      (es/append-events! "p" (mapv (fn [n] {:n n}) (range 10)))
-      ;; Only seqs 8,9,10 are in the buffer now; since-seq=1 fell off the tail
-      (let [result (es/events-since "p" 1 50)]
-        (is (= [8 9 10] (mapv :seq result)))))))
+      (let [seqs (es/append-events! "p" (mapv (fn [n] {:n n}) (range 10)))]
+        ;; Only the last 3 are in the buffer now; the first fell off the tail
+        (is (= (subvec seqs 7) (mapv :seq (es/events-since "p" (first seqs) 50))))))))
 
 (deftest reset-for-tests-clears-all-state-test
   (testing "reset-for-tests! empties the scopes atom and clears shutdown flag"
@@ -74,16 +83,17 @@
 (deftest append-events-assigned-seqs-returned-test
   (testing "append-events! returns the assigned seq numbers in order"
     (let [seqs (es/append-events! "p" [{:n 1} {:n 2}])]
-      (is (= [1 2] seqs)))))
+      (is (= (mapv :seq (:events (es/get-scope-state "p"))) seqs))
+      (is (= (inc (first seqs)) (second seqs))))))
 
 (deftest append-events-returns-full-range-even-when-trimmed-test
   (testing "return value covers the full assigned range even if the ring
             buffer trimmed the oldest of the new events"
     (with-redefs [config/event-buffer-size (fn [] 3)]
       (let [seqs (es/append-events! "p" [{:n 1} {:n 2} {:n 3} {:n 4} {:n 5}])]
-        (is (= [1 2 3 4 5] seqs)
-            "seqs 1-5 were assigned even though 1 and 2 were trimmed from the buffer")
-        (is (= [3 4 5] (mapv :seq (:events (es/get-scope-state "p")))))))))
+        (is (= (vec (range (first seqs) (+ (first seqs) 5))) seqs)
+            "all 5 seqs were assigned even though the first 2 were trimmed from the buffer")
+        (is (= (subvec seqs 2) (mapv :seq (:events (es/get-scope-state "p")))))))))
 
 ;; ============================================================================
 ;; wait-for-event (blocking wait) tests
@@ -92,15 +102,15 @@
 (deftest wait-returns-buffered-events-immediately-test
   (testing "wait returns events already in the buffer without blocking"
     (async done
-           (es/append-events! "p" [{:event-type :x :n 1}
-                                   {:event-type :x :n 2}])
-           (-> (es/wait-for-event {:scope "p" :since-seq 0
-                                   :timeout-ms 10000 :max-events 50})
-               (.then (fn [result]
-                        (is (= 2 (count (:events result))))
-                        (is (= 2 (:next-seq result)))
-                        (is (false? (:timed-out result)))
-                        (done)))))))
+           (let [seqs (es/append-events! "p" [{:event-type :x :n 1}
+                                              {:event-type :x :n 2}])]
+             (-> (es/wait-for-event {:scope "p" :since-seq 0
+                                     :timeout-ms 10000 :max-events 50})
+                 (.then (fn [result]
+                          (is (= 2 (count (:events result))))
+                          (is (= (last seqs) (:next-seq result)))
+                          (is (false? (:timed-out result)))
+                          (done))))))))
 
 (deftest wait-blocks-then-wakes-on-new-events-test
   (testing "when no buffered events, wait blocks until append-events! arrives"
@@ -153,8 +163,8 @@
 (deftest wait-since-seq-past-end-blocks-test
   (testing "since-seq beyond last buffered event blocks instead of returning immediately"
     (async done
-           (es/append-events! "p6" [{:event-type :x :n 1}])
-           (-> (es/wait-for-event {:scope "p6" :since-seq 99
+           (-> (es/wait-for-event {:scope "p6"
+                                   :since-seq (+ 98 (first (es/append-events! "p6" [{:event-type :x :n 1}])))
                                    :timeout-ms 30 :max-events 50})
                (.then (fn [result]
                         (is (= [] (:events result)))
@@ -164,13 +174,13 @@
 (deftest wait-max-events-cap-respected-test
   (testing "max-events limits the returned events"
     (async done
-           (es/append-events! "p7" (mapv (fn [n] {:n n}) (range 10)))
-           (-> (es/wait-for-event {:scope "p7" :since-seq 0
-                                   :timeout-ms 0 :max-events 3})
-               (.then (fn [result]
-                        (is (= 3 (count (:events result))))
-                        (is (= 3 (:next-seq result)))
-                        (done)))))))
+           (let [seqs (es/append-events! "p7" (mapv (fn [n] {:n n}) (range 10)))]
+             (-> (es/wait-for-event {:scope "p7" :since-seq 0
+                                     :timeout-ms 0 :max-events 3})
+                 (.then (fn [result]
+                          (is (= 3 (count (:events result))))
+                          (is (= (nth seqs 2) (:next-seq result)))
+                          (done))))))))
 
 (deftest wait-multiple-concurrent-subscribers-wake-test
   (testing "all pending subscribers wake when events arrive"
@@ -194,12 +204,12 @@
 (deftest concurrent-waiters-different-since-seq-test
   (testing "two waiters with different since-seq see different slices of the same drain"
     (async done
-           (es/append-events! "p-multi"
-                              [{:event-type :x :n 1}
-                               {:event-type :x :n 2}])
-           (let [p1 (es/wait-for-event {:scope "p-multi" :since-seq 1
+           (let [[s1 s2] (es/append-events! "p-multi"
+                                            [{:event-type :x :n 1}
+                                             {:event-type :x :n 2}])
+                 p1 (es/wait-for-event {:scope "p-multi" :since-seq s1
                                         :timeout-ms 5000 :max-events 50})
-                 p2 (es/wait-for-event {:scope "p-multi" :since-seq 2
+                 p2 (es/wait-for-event {:scope "p-multi" :since-seq s2
                                         :timeout-ms 5000 :max-events 50})]
              (js/setTimeout
               (fn []
@@ -208,10 +218,10 @@
              (-> (js/Promise.all #js [p1 p2])
                  (.then (fn [results]
                           (let [[r1 r2] (js->clj results :keywordize-keys true)]
-                       ;; p1 returns immediately because since-seq=1 has seq 2 ready
-                            (is (= [2] (mapv :seq (:events r1))))
-                       ;; p2 starts at 2, nothing buffered yet → blocks for seq 3
-                            (is (= [3] (mapv :seq (:events r2))))
+                       ;; p1 returns immediately: s2 is already buffered
+                            (is (= [s2] (mapv :seq (:events r1))))
+                       ;; p2 has seen s2, so it blocks for the next one
+                            (is (= [(inc s2)] (mapv :seq (:events r2))))
                             (is (false? (:timed-out r1)))
                             (is (false? (:timed-out r2)))
                             (done)))))))))

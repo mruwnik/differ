@@ -25,9 +25,10 @@
    nil / blank / non-string scope at the boundary — no producer can
    leak a zombie scope entry by passing in a bad key.
 
-   Note: `:next-seq` is a JS number. At the safe integer limit
-   (2^53 - 1), even at 1000 events/poll on a 30s interval, overflow is
-   on the order of 8500 years — no rollover handling needed."
+   Seqs start from the clock in microseconds, so they keep increasing
+   when a scope starts afresh (a server restart, a reclaimed scope) and a
+   caller's since-seq from before can't hide the new events. That stays
+   under the safe integer limit (2^53 - 1) until about the year 2255."
   (:require [clojure.string :as str]
             [differ.config :as config]))
 
@@ -46,7 +47,7 @@
 
 (defn empty-scope-state []
   {:events      []
-   :next-seq    1
+   :next-seq    (* 1000 (js/Date.now))
    :subscribers []
    :last-touched 0})
 
@@ -144,13 +145,12 @@
     []
     (let [capacity (config/event-buffer-size)
           now-iso (iso-now)
-          [old-states _new-states]
-          (swap-vals! scopes-state update scope
-                      (fn [state]
-                        (append-events-to-state (or state (empty-scope-state))
-                                                new-events capacity now-iso scope)))
-          start-seq (:next-seq (or (get old-states scope) (empty-scope-state)))
-          assigned (vec (range start-seq (+ start-seq (count new-events))))]
+          new-states (swap! scopes-state update scope
+                            (fn [state]
+                              (append-events-to-state (or state (empty-scope-state))
+                                                      new-events capacity now-iso scope)))
+          end-seq (:next-seq (get new-states scope))
+          assigned (vec (range (- end-seq (count new-events)) end-seq))]
       (drain-subscribers! scope)
       assigned)))
 
