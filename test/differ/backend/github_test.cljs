@@ -1,8 +1,10 @@
 (ns differ.backend.github-test
   "Tests for the GitHub PR backend implementation.
    Tests pure functions and URL parsing - network calls are not tested here."
-  (:require [clojure.test :refer [deftest testing is are]]
+  (:require [clojure.test :refer [deftest testing is are async]]
+            [clojure.string :as str]
             [differ.backend.github :as github]
+            [differ.config :as config]
             [differ.backend.protocol :as proto]))
 
 ;; ============================================================================
@@ -149,3 +151,77 @@
     nil                    ["IC_1" "R_APPROVED"]
     "2026-11-11T00:00:00Z" ["R_APPROVED"]
     "2026-11-12T00:00:00Z" []))
+
+;; ============================================================================
+;; submit-review! APPROVE tests (fetch stubbed)
+;; ============================================================================
+
+(defn- fake-github
+  "A fetch stub answering the GraphQL calls submit-review! makes, recording
+   each {:query :variables} in `calls`."
+  [calls pending-review-id]
+  (fn [_url opts]
+    (let [{:strs [query variables]} (js->clj (js/JSON.parse (.-body opts)))
+          data (cond
+                 (str/includes? query "submitPullRequestReview(")
+                 {:submitPullRequestReview {:pullRequestReview {:id pending-review-id :state "APPROVED"}}}
+
+                 (str/includes? query "addPullRequestReview(")
+                 {:addPullRequestReview {:pullRequestReview {:id "PRR_new" :state "APPROVED"}}}
+
+                 (str/includes? query "states: [PENDING]")
+                 {:repository {:pullRequest {:reviews {:nodes (if pending-review-id
+                                                                [{:id pending-review-id :viewerDidAuthor true}]
+                                                                [])}}}}
+
+                 :else
+                 {:repository {:pullRequest {:id "PR_1"}}})]
+      (swap! calls conj {:query query :variables variables})
+      (js/Promise.resolve #js {:ok true :json #(js/Promise.resolve (clj->js {:data data}))}))))
+
+(defn- approve!
+  "Approve owner/repo#1 with `whitelist` configured, fetch stubbed by
+   `fake-fetch`. Resolves to {:result ..} or {:error ..}."
+  [whitelist fake-fetch]
+  (let [original js/globalThis.fetch
+        backend (github/create-github-backend "owner" "repo" 1 "token")]
+    (set! js/globalThis.fetch fake-fetch)
+    (-> (js/Promise.resolve nil)
+        (.then (fn [_] (with-redefs [config/get-value #(get {:approve-whitelist whitelist} %)]
+                         (proto/submit-review! backend {:body "LGTM" :event "APPROVE"}))))
+        (.then (fn [r] {:result r}) (fn [e] {:error e}))
+        (.finally #(set! js/globalThis.fetch original)))))
+
+(defn- mutation-input [calls mutation]
+  (some #(when (str/includes? (:query %) mutation) (get-in % [:variables "input"])) calls))
+
+(deftest submit-review-approve-denied-for-unlisted-repo-test
+  (async done
+         (let [calls (atom [])]
+           (-> (approve! ["owner/other"] (fake-github calls nil))
+               (.then (fn [{:keys [error]}]
+                        (is (= :permission-denied (:code (ex-data error))))
+                        (is (empty? @calls))))
+               (.finally done)))))
+
+(deftest submit-review-approve-without-pending-review-test
+  (async done
+         (let [calls (atom [])]
+           (-> (approve! ["owner/*"] (fake-github calls nil))
+               (.then (fn [{:keys [result]}]
+                        (is (= {:submitted true :review-id "PRR_new" :state "APPROVED"} result))
+                        (let [input (mutation-input @calls "addPullRequestReview(")]
+                          (is (= "APPROVE" (get input "event")))
+                          (is (= "PR_1" (get input "pullRequestId")))
+                          (is (str/starts-with? (get input "body") "LGTM")))))
+               (.finally done)))))
+
+(deftest submit-review-approve-submits-pending-review-test
+  (async done
+         (let [calls (atom [])]
+           (-> (approve! ["owner/repo"] (fake-github calls "PRR_pending"))
+               (.then (fn [{:keys [result]}]
+                        (is (= {:submitted true :review-id "PRR_pending" :state "APPROVED"} result))
+                        (is (= {"pullRequestReviewId" "PRR_pending" "event" "APPROVE"}
+                               (dissoc (mutation-input @calls "submitPullRequestReview(") "body")))))
+               (.finally done)))))

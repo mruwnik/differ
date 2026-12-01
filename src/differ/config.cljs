@@ -47,7 +47,11 @@
    ;; Push whitelist - controls which repos/branches can be pushed
    ;; Empty map = all repos/branches allowed
    ;; Example: {"owner/repo" ["feature/*" "fix/*"], "myorg/*" ["*"]}
-   :push-whitelist {}})
+   :push-whitelist {}
+
+   ;; Repos (wildcards allowed, e.g. "myorg/*") whose PRs submit_review may
+   ;; approve. Empty = approving is disabled everywhere.
+   :approve-whitelist []})
 
 (defonce ^:private config-cache (atom nil))
 

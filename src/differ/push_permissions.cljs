@@ -123,6 +123,12 @@
     ;; No whitelist configured - allow all
     {:allowed true}))
 
+(defn approve-allowed?
+  "Whether submit_review may APPROVE PRs on repo (owner/repo).
+   Unlike pushes, an empty :approve-whitelist denies everything."
+  [repo]
+  (boolean (some #(pattern-matches? % repo) (config/get-value :approve-whitelist))))
+
 (defn validate-push!
   "Validate that push is allowed, throwing if not.
    Args:

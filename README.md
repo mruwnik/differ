@@ -154,7 +154,7 @@ Required arguments are listed; see each tool's schema (`tools/list`) for the opt
 | `add_comment` | `session_id`, `text`, `author` | Add a comment, or a reply with `parent_id` |
 | `resolve_comment` | `session_id`, `comment_id`, `author` | Mark a comment thread as resolved |
 | `unresolve_comment` | `session_id`, `comment_id`, `author` | Reopen a resolved comment thread |
-| `submit_review` | `session_id` | Finish your review with an optional summary comment |
+| `submit_review` | `session_id` | Finish your review with an optional summary comment; `event: "APPROVE"` approves the PR (see [Approve whitelist](#approve-whitelist)) |
 
 **GitHub and events**
 
@@ -432,6 +432,16 @@ export PUSH_WHITELIST='{"owner/repo": ["main", "develop"]}'
 ```
 
 Its entries are merged over those in `config.edn` (an entry for the same repo key replaces it). An unset or empty `PUSH_WHITELIST`, `{}`, or invalid JSON (logged as a warning) leaves the `config.edn` whitelist unchanged, so with the shipped config all repos and branches are allowed.
+
+### Approve whitelist
+
+`submit_review` with `event: "APPROVE"` approves a GitHub PR as the signed-in user, but only in repos listed in `config.edn`:
+
+```edn
+{:approve-whitelist ["owner/repo" "myorg/*"]}
+```
+
+Unlike the push whitelist, an empty list (the default) disables approving everywhere.
 
 ### GitHub access
 

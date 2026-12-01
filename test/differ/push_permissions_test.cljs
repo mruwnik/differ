@@ -1,6 +1,7 @@
 (ns differ.push-permissions-test
   "Tests for push permissions whitelist functionality."
-  (:require [clojure.test :refer [deftest testing is]]
+  (:require [clojure.test :refer [deftest testing is are]]
+            [differ.config :as config]
             [differ.push-permissions :as perms]))
 
 ;; ============================================================================
@@ -132,6 +133,22 @@
       ;; some returns nil (not false) when nothing matches
       (is (not (branch-matches? "main")))
       (is (not (branch-matches? "develop"))))))
+
+;; ============================================================================
+;; approve-allowed? tests
+;; ============================================================================
+
+(deftest approve-allowed?-test
+  (are [whitelist repo allowed?]
+       (= allowed? (with-redefs [config/get-value #(get {:approve-whitelist whitelist} %)]
+                     (perms/approve-allowed? repo)))
+    nil                    "owner/repo"  false
+    []                     "owner/repo"  false
+    ["owner/repo"]         "owner/repo"  true
+    ["owner/repo"]         "owner/other" false
+    ["owner/*"]            "owner/other" true
+    ["owner/*"]            "else/repo"   false
+    ["a/b" "owner/repo"]   "owner/repo"  true))
 
 ;; ============================================================================
 ;; validate-push! tests
