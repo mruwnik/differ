@@ -346,7 +346,8 @@
 
 (defn- ci-status-with
   "get-ci-status against a fake GitHub answering the full CI query with
-   `contexts-errors` and the state-only query with `state-errors`.
+   `contexts-errors` (or an HTTP 502 for :http-502) and the state-only query
+   with `state-errors`.
    Resolves to {:ci .. :error .. :queries n}."
   [contexts-errors state-errors]
   (let [original js/globalThis.fetch
@@ -357,10 +358,14 @@
           (fn [_url opts]
             (swap! queries inc)
             (let [query (get (js->clj (js/JSON.parse (.-body opts))) "query")
-                  body (if (str/includes? query "contexts")
+                  contexts? (str/includes? query "contexts")
+                  body (if contexts?
                          (cond-> {:data (rollup {:contexts {:nodes [nil]}})} (seq contexts-errors) (assoc :errors contexts-errors))
                          (cond-> {:data (rollup {})} (seq state-errors) (assoc :errors state-errors)))]
-              (js/Promise.resolve #js {:ok true :json #(js/Promise.resolve (clj->js body))}))))
+              (js/Promise.resolve
+               (if (and contexts? (= :http-502 contexts-errors))
+                 #js {:ok false :status 502 :text #(js/Promise.resolve "Bad Gateway")}
+                 #js {:ok true :json #(js/Promise.resolve (clj->js body))})))))
     (-> (proto/get-ci-status backend)
         (.then (fn [ci] {:ci ci}) (fn [e] {:error e}))
         (.then #(assoc % :queries @queries))
@@ -387,6 +392,8 @@
                      (js/Promise.resolve nil)
                      [;; not a refusal of the check-run contexts: no fallback
                       [[{:message "Something went wrong"}] [] 1]
+                      [[contexts-forbidden {:message "Something went wrong"}] [] 1]
+                      [:http-502 [] 1]
                       [[(dissoc contexts-forbidden :path)] [] 1]
                       [[(assoc contexts-forbidden :path ["repository"])] [] 1]
                       ;; the fallback fails too
