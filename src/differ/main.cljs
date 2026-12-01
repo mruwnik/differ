@@ -9,9 +9,9 @@
 (defonce ^:private server (atom nil))
 
 (defn- get-port []
-  (or (some-> js/process.env.PORT js/parseInt)
-      ;; Also validates the config, so a bad one stops startup
-      (config/get-value :port)))
+  ;; Read the config even when PORT is set: that validates it, so a bad one stops startup
+  (let [configured (config/get-value :port)]
+    (or (some-> js/process.env.PORT js/parseInt) configured)))
 
 (defn start []
   (when-not @server
