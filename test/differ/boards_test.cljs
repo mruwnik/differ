@@ -177,15 +177,14 @@
       ;; Should skip the blocked task and take blocker (first pending unblocked)
       (is (= (:id blocker) (:id taken)))))
 
-  (testing "auto-assign fails when no available tasks"
+  (testing "auto-assign returns nil when no available tasks"
     (let [task (boards/create-task! {:repo-path "/tmp/auto-empty" :title "Only task"})
           _ (boards/take-task! {:task-id (:id task)
                                 :worker-name "agent"
                                 :worker-id "w"})]
-      (is (thrown-with-msg? js/Error #"No available tasks"
-                            (boards/take-task! {:repo-path "/tmp/auto-empty"
-                                                :worker-name "agent-2"
-                                                :worker-id "w2"})))))
+      (is (nil? (boards/take-task! {:repo-path "/tmp/auto-empty"
+                                    :worker-name "agent-2"
+                                    :worker-id "w2"})))))
 
   (testing "auto-assign fails when no board exists"
     (is (thrown-with-msg? js/Error #"No board found"
@@ -271,22 +270,20 @@
                                               :move-to "bogus"
                                               :worker-name "w"}))))
 
-  (testing "empty queue names the queue in the error"
+  (testing "empty queue is nil, not an error"
     (boards/get-or-create-board! "/tmp/queue-repo8")
-    (is (thrown-with-msg? js/Error #"No available tasks in queue 'ready'"
-                          (boards/take-task! {:repo-path "/tmp/queue-repo8"
-                                              :status "ready"
-                                              :worker-name "w"}))))
+    (is (nil? (boards/take-task! {:repo-path "/tmp/queue-repo8"
+                                  :status "ready"
+                                  :worker-name "w"}))))
 
   (testing "blocked tasks are skipped in non-pending queues too"
     (let [dep (boards/create-task! {:repo-path "/tmp/queue-repo9" :title "Dep"})
           t (boards/create-task! {:repo-path "/tmp/queue-repo9" :title "Blocked ready"
                                   :blocked-by [(:id dep)]})
           _ (boards/update-task! (:id t) {:status "ready"})]
-      (is (thrown-with-msg? js/Error #"No available tasks in queue 'ready'"
-                            (boards/take-task! {:repo-path "/tmp/queue-repo9"
-                                                :status "ready"
-                                                :worker-name "w"}))))))
+      (is (nil? (boards/take-task! {:repo-path "/tmp/queue-repo9"
+                                    :status "ready"
+                                    :worker-name "w"}))))))
 
 ;; ============================================================================
 ;; Update Task Tests
@@ -931,10 +928,9 @@
     (testing "tag matching is case-insensitive"
       (is (= (:id ui) (:id (boards/take-task! {:repo-path repo :worker-name "w"
                                                 :tags ["FrontEnd"]})))))
-    (testing "throws when no task matches the tags"
-      (is (thrown-with-msg? js/Error #"No available tasks"
-                            (boards/take-task! {:repo-path repo :worker-name "w"
-                                                :tags ["security"]}))))))
+    (testing "nil when no task matches the tags"
+      (is (nil? (boards/take-task! {:repo-path repo :worker-name "w"
+                                    :tags ["security"]}))))))
 
 (deftest list-tasks-priority-order-and-tag-filter-test
   (let [repo "/tmp/pt-list"
@@ -982,8 +978,13 @@
       (is (= "bob" (:assignee (boards/update-task! (:id task) {:assignee "bob"})))))
     (testing "omitting assignee leaves it unchanged"
       (is (= "bob" (:assignee (boards/update-task! (:id task) {:title "renamed"})))))
-    (testing "status change keeps the assignee (unlike the worker claim)"
-      (is (= "bob" (:assignee (boards/update-task! (:id task) {:status "testing"})))))
+    (testing "unclaimed status change (human drag, column removal) keeps the assignee"
+      (is (= "bob" (:assignee (boards/update-task! (:id task) {:status "ready"})))))
+    (testing "status change by the claiming assignee clears it, so the next phase is claimable by anyone"
+      (boards/take-task! {:task-id (:id task) :worker-name "bob" :status "ready"})
+      (is (nil? (:assignee (boards/update-task! (:id task) {:status "testing"})))))
+    (testing "an assignee given with the status change is kept"
+      (is (= "carol" (:assignee (boards/update-task! (:id task) {:status "in_review" :assignee "carol"})))))
     (testing "nil clears it"
       (is (nil? (:assignee (boards/update-task! (:id task) {:assignee nil})))))
     (testing "blank clears it"
@@ -1308,9 +1309,8 @@
 (deftest take-task-auto-assign-skips-live-claims-test
   (let [repo "/tmp/lease-auto-live"]
     (claimed-task! repo "alice")
-    (is (thrown-with-msg? js/Error #"No available tasks"
-                          (at 3 #(boards/take-task! {:repo-path repo :worker-name "bob"
-                                                     :status "in_progress"}))))))
+    (is (nil? (at 3 #(boards/take-task! {:repo-path repo :worker-name "bob"
+                                         :status "in_progress"}))))))
 
 (deftest take-task-auto-assign-takes-over-lapsed-claim-test
   (let [repo "/tmp/lease-auto"
@@ -2110,13 +2110,27 @@
 (deftest remove-board-status-moves-tasks-test
   (let [board (fresh-board)
         repo (:repo-path board)
-        moved (boards/create-task! {:repo-path repo :title "moved"})
+        moved (boards/create-task! {:repo-path repo :title "moved" :assignee "alice"})
         untouched (boards/create-task! {:repo-path repo :title "untouched"})]
     (boards/update-task! (:id moved) {:status "testing"})
     (boards/take-task! {:task-id (:id moved) :worker-name "alice"
                         :status "testing" :move-to "testing"})
     (boards/remove-board-status! (:id board) "testing" {:move-to "in_review"})
-    (is (= {:status "in_review" :worker-name nil}
-           (select-keys (boards/get-task (:id moved)) [:status :worker-name])))
+    (is (= {:status "in_review" :worker-name nil :assignee "alice"}
+           (select-keys (boards/get-task (:id moved)) [:status :worker-name :assignee])))
     (is (= "pending" (:status (boards/get-task (:id untouched)))))
     (is (not (some #{"testing"} (:statuses (boards/get-board (:id board))))))))
+
+(deftest task-mutations-notify-board-waiters-test
+  (let [repo "/tmp/notify"
+        board-id (:id (boards/get-or-create-board! repo))
+        notified (atom [])
+        task-id (atom nil)
+        steps [["create" #(reset! task-id (:id (boards/create-task! {:repo-path repo :title "t"})))]
+               ["take" #(boards/take-task! {:task-id @task-id :worker-name "w"})]
+               ["note" #(boards/add-note! {:task-id @task-id :author "w" :content "n"})]
+               ["update" #(boards/update-task! @task-id {:status "in_review"})]
+               ["release" #(boards/release-task! @task-id {})]]]
+    (with-redefs [boards/notify-board-changed! #(swap! notified conj %)]
+      (is (= (into {} (map (fn [[k _]] [k [board-id]]) steps))
+             (into {} (map (fn [[k f]] (reset! notified []) (f) [k @notified]) steps)))))))

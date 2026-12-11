@@ -12,7 +12,9 @@
             [differ.boards :as boards]
             [differ.backend.protocol :as proto]
             [differ.db :as db]
-            [differ.sessions :as sessions]))
+            [differ.sessions :as sessions]
+            [differ.oauth :as oauth]
+            ["events" :refer [EventEmitter]]))
 
 ;; No shared env needed — each test stubs the boards fns it calls.
 (use-fixtures :each
@@ -96,3 +98,70 @@
                                (select-keys @captured [:body :event :commit-sha])))))
                (.catch #(is false (str "rejected: " %)))
                (.finally done)))))
+
+(deftest take-task-empty-queue-is-a-status-not-an-error-test
+  (with-redefs [boards/take-task! (constantly nil)]
+    (is (= {:status "empty" :queue "in_review"}
+           (mcp/handle-tool "take_task" {:repo-path "/tmp/r" :worker-name "w" :status "in_review"})))))
+
+(defn- stub-board!
+  "Stub the board fns take_task uses, claims answered in order from
+   `claims`. set! rather than with-redefs: the retry runs after the body
+   returns. Returns a fn restoring the originals."
+  [claims]
+  (let [originals [boards/get-board-by-repo boards/get-board boards/take-task!]
+        remaining (atom claims)]
+    (set! boards/get-board-by-repo (constantly {:id "b"}))
+    (set! boards/get-board (constantly {:id "b" :repo-path "/tmp/r"}))
+    (set! boards/take-task! (fn [_] (let [[t] @remaining] (swap! remaining rest) t)))
+    #(let [[a b c] originals]
+       (set! boards/get-board-by-repo a)
+       (set! boards/get-board b)
+       (set! boards/take-task! c))))
+
+(deftest take-task-wait-claims-a-task-that-arrives-test
+  (async done
+         (let [restore! (stub-board! [nil {:id "t" :board-id "b"}])
+               p (mcp/handle-tool "take_task" {:repo-path "/tmp/r" :worker-name "w" :wait-ms 5000})]
+           (boards/notify-board-changed! "b")
+           (-> p
+               (.then #(is (= "t" (get-in % [:task :id]))))
+               (.finally #(do (restore!) (done)))))))
+
+(deftest take-task-wait-times-out-as-empty-test
+  (async done
+         (let [restore! (stub-board! [])]
+           (-> (mcp/handle-tool "take_task" {:repo-path "/tmp/r" :worker-name "w" :wait-ms 20})
+               (.then #(is (= {:status "empty" :queue "pending"} %)))
+               (.finally #(do (restore!) (done)))))))
+
+(deftest take-task-rejects-invalid-wait-ms-test
+  (doseq [wait-ms ["5000" -1 1.5 true]]
+    (with-redefs [boards/take-task! (fn [_] (throw (js/Error. "must not claim")))]
+      (is (= {:error "wait_ms must be a non-negative integer"}
+             (mcp/handle-tool "take_task" {:repo-path "/tmp/r" :worker-name "w" :wait-ms wait-ms}))))))
+
+(deftest take-task-wait-stops-claiming-once-client-disconnects-test
+  (async done
+         (let [restore-board! (stub-board! [nil {:id "t" :board-id "b"}])
+               verify-token oauth/verify-token
+               res (EventEmitter.)
+               req #js {:headers #js {:authorization "Bearer t"}
+                        :body #js {:jsonrpc "2.0" :id 1 :method "tools/call"
+                                   :params #js {:name "take_task"
+                                                :arguments #js {:repo_path "/tmp/r" :worker_name "w" :wait_ms 5000}}}}
+               responded (js/Promise. (fn [resolve]
+                                        (set! (.-status res) (fn [_] res))
+                                        (set! (.-json res) resolve)))]
+           (set! oauth/verify-token (constantly true))
+           (mcp/mcp-handler req res)
+           (.emit res "close")
+           (boards/notify-board-changed! "b")
+           (-> responded
+               (.then (fn [^js body]
+                        (is (= {:status "empty" :queue "pending"}
+                               (js->clj (js/JSON.parse (.-text (aget body "result" "content" 0)))
+                                        :keywordize-keys true)))))
+               (.finally #(do (set! oauth/verify-token verify-token)
+                              (restore-board!)
+                              (done)))))))

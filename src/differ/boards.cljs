@@ -7,6 +7,42 @@
             ["path" :as path]))
 
 ;; ============================================================================
+;; Board change notification
+;; ============================================================================
+
+;; board-id -> {token resolve-fn}. Lets take_task long-poll instead of
+;; agents polling an empty queue.
+(defonce ^:private board-waiters (atom {}))
+
+(defn notify-board-changed!
+  "Wake every waiter on `board-id`. Called inside write transactions: a
+   rolled-back write only causes a spurious wake, and waiters just retry."
+  [board-id]
+  (let [[old _] (swap-vals! board-waiters dissoc board-id)]
+    (run! #(%) (vals (get old board-id)))))
+
+(defn next-board-change
+  "Promise resolving true on the next change to `board-id`, or false after
+   `timeout-ms`. Registers synchronously, so a change made after a failed
+   claim in the same tick is never missed. Only writes wake waiters: a claim
+   lease lapsing changes nothing, so callers must loop rather than rely on
+   prompt takeover."
+  [board-id timeout-ms]
+  (js/Promise.
+   (fn [resolve]
+     (let [token (js-obj)
+           timer (js/setTimeout (fn []
+                                  (swap! board-waiters update board-id dissoc token)
+                                  (resolve false))
+                                timeout-ms)]
+       (swap! board-waiters assoc-in [board-id token]
+              (fn [] (js/clearTimeout timer) (resolve true)))))))
+
+(defn- touch-board! [board-id now]
+  (.run (.prepare (db/db) "UPDATE boards SET updated_at = ? WHERE id = ?") now board-id)
+  (notify-board-changed! board-id))
+
+;; ============================================================================
 ;; Row converters
 ;; ============================================================================
 
@@ -619,14 +655,14 @@
       (require-existing-status board move-to))
     (let [txn (.transaction (db/db)
                             (fn []
-                              (let [task-ids (->> (.all (.prepare (db/db) "SELECT id FROM tasks WHERE board_id = ? AND status = ?")
-                                                        board-id status)
-                                                  (map #(.-id ^js %)))]
-                                (when (and (seq task-ids) (not move-to))
-                                  (throw (js/Error. (str "Status '" status "' still has " (count task-ids)
+                              (let [rows (.all (.prepare (db/db) "SELECT id, assignee FROM tasks WHERE board_id = ? AND status = ?")
+                                               board-id status)]
+                                (when (and (seq rows) (not move-to))
+                                  (throw (js/Error. (str "Status '" status "' still has " (count rows)
                                                          " task(s); pass move_to to move them to another status"))))
-                                (doseq [id task-ids]
-                                  (update-task! id {:status move-to}))
+                                ;; Removing a column isn't the assignee finishing a phase.
+                                (doseq [^js row rows]
+                                  (update-task! (.-id row) {:status move-to :assignee (.-assignee row)}))
                                 (save-board-statuses! board-id (vec (remove #{status} (:statuses board)))))))]
       (txn))))
 
@@ -684,8 +720,7 @@
                                                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")]
                               (.run stmt id (:id board) title description (or priority 0)
                                     (normalize-assignee assignee) parent-id now now))
-                            (let [^js update-stmt (.prepare (db/db) "UPDATE boards SET updated_at = ? WHERE id = ?")]
-                              (.run update-stmt now (:id board)))
+                            (touch-board! (:id board) now)
                             ;; New tasks take the tasks.status column default.
                             (record-status-event! {:task-id id :board-id (:id board)
                                                    :to-status "pending" :created-at now})
@@ -734,7 +769,8 @@
    and unblocked). Otherwise auto-assigns the highest-priority (then oldest)
    available task on the board identified by :repo-path, restricted to tasks
    having any of :tags when given (:tags is ignored with :task-id). Tasks
-   with an assignee can only be claimed by that worker-name. Claiming sets the worker; a status change
+   with an assignee can only be claimed by that worker-name. Returns nil when
+   auto-assign finds nothing: an empty queue is normal. Claiming sets the worker; a status change
    via update-task! releases it again, so each lifecycle phase is claimed
    separately. A claim whose lease has lapsed (no task activity for
    config/claim-lease-hours) counts as unclaimed; taking it over from another
@@ -774,57 +810,51 @@
                                         (throw (js/Error. (str "No board found for repo: " repo-path))))
                                       (validate-board-status board queue-status)
                                       (validate-board-status board target-status)
-                                      (let [^js r (find-next-available-task-row (:id board) queue-status worker-name tags)]
-                                        (when-not r
-                                          (throw (js/Error. (str "No available tasks in queue '" queue-status "'"
-                                                                 (when (seq tags)
-                                                                   (str " with tags " (str/join ", " (normalize-tags tags))))))))
-                                        r)))]
-                  ;; Check for unresolved dependencies (only needed for explicit task-id;
-                  ;; auto-assign already filters these out in the SQL query)
-                              (when task-id
-                                (let [^js deps-stmt (.prepare (db/db)
-                                                              "SELECT COUNT(*) as count FROM task_dependencies td
-                                                   JOIN tasks t ON t.id = td.depends_on_task_id
-                                                   WHERE td.task_id = ? AND t.status != 'done'")
-                                      ^js deps-row (.get deps-stmt task-id)]
-                                  (when (pos? (.-count deps-row))
-                                    (throw (js/Error. "Task is blocked by unresolved dependencies")))))
-                              (let [tid (.-id row)
-                                    now (util/now-iso)
-                                    ^js update-stmt (.prepare (db/db)
-                                                              "UPDATE tasks SET status = ?, worker_name = ?, worker_id = ?, claimer_active_at = ?, updated_at = ?
-                                                   WHERE id = ?")]
-                                (.run update-stmt target-status worker-name worker-id now now tid)
-                                (when (not= target-status (.-status row))
-                                  (record-status-event! {:task-id tid :board-id (.-board_id row)
-                                                         :from-status (.-status row) :to-status target-status
-                                                         :worker-name worker-name :created-at now}))
-                    ;; Update board timestamp
-                                (let [^js board-stmt (.prepare (db/db) "UPDATE boards SET updated_at = ? WHERE id = ?")]
-                                  (.run board-stmt now (.-board_id row)))
-                    ;; Any remaining previous worker held a lapsed claim; record the takeover
-                                (when-let [old-worker (.-worker_name row)]
-                                  (record-claim-event! tid old-worker "taken_over" now))
-                                (record-claim-event! tid worker-name "claimed" now)
-                                (when-let [old-worker (.-worker_name row)]
-                                  (when (not= old-worker worker-name)
-                                    (let [^js note-stmt (.prepare (db/db)
+                                      (find-next-available-task-row (:id board) queue-status worker-name tags)))]
+                              (when row
+                                ;; Check for unresolved dependencies (only needed for explicit task-id;
+                                ;; auto-assign already filters these out in the SQL query)
+                                (when task-id
+                                  (let [^js deps-stmt (.prepare (db/db)
+                                                                "SELECT COUNT(*) as count FROM task_dependencies td
+                                                     JOIN tasks t ON t.id = td.depends_on_task_id
+                                                     WHERE td.task_id = ? AND t.status != 'done'")
+                                        ^js deps-row (.get deps-stmt task-id)]
+                                    (when (pos? (.-count deps-row))
+                                      (throw (js/Error. "Task is blocked by unresolved dependencies")))))
+                                (let [tid (.-id row)
+                                      now (util/now-iso)
+                                      ^js update-stmt (.prepare (db/db)
+                                                                "UPDATE tasks SET status = ?, worker_name = ?, worker_id = ?, claimer_active_at = ?, updated_at = ?
+                                                     WHERE id = ?")]
+                                  (.run update-stmt target-status worker-name worker-id now now tid)
+                                  (when (not= target-status (.-status row))
+                                    (record-status-event! {:task-id tid :board-id (.-board_id row)
+                                                           :from-status (.-status row) :to-status target-status
+                                                           :worker-name worker-name :created-at now}))
+                                  (touch-board! (.-board_id row) now)
+                                  ;; Any remaining previous worker held a lapsed claim; record the takeover
+                                  (when-let [old-worker (.-worker_name row)]
+                                    (record-claim-event! tid old-worker "taken_over" now))
+                                  (record-claim-event! tid worker-name "claimed" now)
+                                  (when-let [old-worker (.-worker_name row)]
+                                    (when (not= old-worker worker-name)
+                                      (let [^js note-stmt (.prepare (db/db)
+                                                                    "INSERT INTO task_notes (id, task_id, author, content, created_at)
+                                                       VALUES (?, ?, ?, ?, ?)")]
+                                        (.run note-stmt (util/gen-uuid) tid worker-name
+                                              (str "Claim taken over from " old-worker
+                                                   " (lease expired, idle " (idle-hours (.-updated_at row) now) "h)")
+                                              now))))
+                                  ;; Add note if provided
+                                  (when note
+                                    (let [note-id (util/gen-uuid)
+                                          ^js note-stmt (.prepare (db/db)
                                                                   "INSERT INTO task_notes (id, task_id, author, content, created_at)
-                                                     VALUES (?, ?, ?, ?, ?)")]
-                                      (.run note-stmt (util/gen-uuid) tid worker-name
-                                            (str "Claim taken over from " old-worker
-                                                 " (lease expired, idle " (idle-hours (.-updated_at row) now) "h)")
-                                            now))))
-                    ;; Add note if provided
-                                (when note
-                                  (let [note-id (util/gen-uuid)
-                                        ^js note-stmt (.prepare (db/db)
-                                                                "INSERT INTO task_notes (id, task_id, author, content, created_at)
-                                                     VALUES (?, ?, ?, ?, ?)")]
-                                    (.run note-stmt note-id tid worker-name note now)))
-                                tid))))]
-    (get-task (txn))))
+                                                       VALUES (?, ?, ?, ?, ?)")]
+                                      (.run note-stmt note-id tid worker-name note now)))
+                                  tid)))))]
+    (some-> (txn) get-task)))
 
 (defn update-task!
   "Update task fields. Validates status against board's allowed statuses.
@@ -836,7 +866,9 @@
    task's current worker.
    Accepts optional :blocked-by to set task dependencies, :priority (integer),
    :tags (replaces all tags; [] clears them) and :assignee (nil/blank clears;
-   unlike the worker, it survives status changes), :add-commits /
+   when not given, a status change while the assignee holds the claim clears
+   it, whoever makes the move, since it would hide the next phase from every
+   other worker; moves of cards the assignee doesn't hold keep it), :add-commits /
    :remove-commits (seqs of commit hashes; removals apply first) and
    :parent-id (nil/blank clears; must be on the same board and must not
    create a cycle).
@@ -883,9 +915,12 @@
                                                   (if persist 1 0)
                                                   (if (:persist task) 1 0))
                                     new-priority (if (some? priority) priority (:priority task))
-                                    new-assignee (if (contains? opts :assignee)
-                                                   (normalize-assignee (:assignee opts))
-                                                   (:assignee task))
+                                    new-assignee (cond
+                                                   (contains? opts :assignee) (normalize-assignee (:assignee opts))
+                                                   (and status-changed?
+                                                        (some? (:worker-name task))
+                                                        (= (:assignee task) (:worker-name task))) nil
+                                                   :else (:assignee task))
                                     new-parent-id (if (contains? opts :parent-id)
                                                     (resolve-parent-id (:parent-id opts))
                                                     (:parent-id task))
@@ -906,9 +941,7 @@
                                                          :from-status (:status task) :to-status status
                                                          :worker-name (or (:worker-name task) author)
                                                          :created-at now}))
-                                ;; Update board timestamp
-                                (let [^js board-stmt (.prepare (db/db) "UPDATE boards SET updated_at = ? WHERE id = ?")]
-                                  (.run board-stmt now (:board-id task)))
+                                (touch-board! (:board-id task) now)
                                 ;; Update dependencies if provided
                                 (when (contains? opts :blocked-by)
                                   (set-task-dependencies! task-id (:blocked-by opts)))
@@ -983,9 +1016,7 @@
                                 (when (and (:worker-name task) (= author (:worker-name task)))
                                   (.run (.prepare (db/db) "UPDATE tasks SET claimer_active_at = ? WHERE id = ?")
                                         now task-id))
-                                ;; Update board timestamp
-                                (let [^js board-stmt (.prepare (db/db) "UPDATE boards SET updated_at = ? WHERE id = ?")]
-                                  (.run board-stmt now (:board-id task)))))))]
+                                (touch-board! (:board-id task) now)))))]
     (txn)
     (let [^js get-stmt (.prepare (db/db) "SELECT * FROM task_notes WHERE id = ?")]
       (row->note (.get get-stmt id)))))
