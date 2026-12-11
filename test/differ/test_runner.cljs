@@ -2,6 +2,7 @@
   "Test runner that requires all test namespaces."
   (:require [cljs.test :refer [run-tests]]
             [differ.test-helpers :as helpers]
+            [differ.test-watchdog :as watchdog]
             ;; Require all test namespaces
             ;; Core tests
             [differ.util-test]
@@ -43,16 +44,45 @@
             [differ.client.task-filter-test]
             [differ.client.board-stats-test]
             [differ.client.board-dnd-test]
-            [differ.client.theme-test]))
+            [differ.client.theme-test]
+            [differ.test-watchdog-test]))
+
+(def test-timeout-ms
+  (or (some-> js/process.env.TEST_TIMEOUT_MS js/parseInt) 30000))
+
+(defonce run-ended? (atom false))
+
+(defonce test-watchdog
+  (watchdog/create test-timeout-ms
+                   (fn [test-name]
+                     (println (str "\nFAIL: " test-name " did not finish within " test-timeout-ms
+                                   "ms (set TEST_TIMEOUT_MS to change)"))
+                     (js/process.exit 1))))
+
+(defmethod cljs.test/report [:cljs.test/default :begin-test-var] [{:keys [var]}]
+  (let [{:keys [ns name]} (meta var)]
+    (watchdog/begin! test-watchdog (str ns "/" name))))
+
+(defmethod cljs.test/report [:cljs.test/default :end-test-var] [_]
+  (watchdog/end! test-watchdog))
 
 (defmethod cljs.test/report [:cljs.test/default :end-run-tests] [m]
+  (reset! run-ended? true)
   (when-not (cljs.test/successful? m)
+    (set! (.-exitCode js/process) 1)))
+
+(defn- fail-unfinished-run []
+  (when-not @run-ended?
+    (println (str "\nFAIL: the run stopped before finishing: "
+                  (or (watchdog/running test-watchdog) "no test running")
+                  " never finished (async test without done?)"))
     (set! (.-exitCode js/process) 1)))
 
 (defn main []
   ;; Never let app code under test open the real ~/.local/share/differ db,
   ;; even from namespaces whose fixtures don't call init-test-db!.
   (helpers/isolate-app-db! (helpers/create-temp-dir "differ-test-app-db"))
+  (.on js/process "beforeExit" fail-unfinished-run)
   (run-tests
    ;; Core tests
    'differ.util-test
@@ -93,4 +123,5 @@
    'differ.client.task-filter-test
    'differ.client.board-stats-test
    'differ.client.board-dnd-test
-   'differ.client.theme-test))
+   'differ.client.theme-test
+   'differ.test-watchdog-test))
