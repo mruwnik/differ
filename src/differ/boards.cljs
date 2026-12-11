@@ -866,9 +866,9 @@
    task's current worker.
    Accepts optional :blocked-by to set task dependencies, :priority (integer),
    :tags (replaces all tags; [] clears them) and :assignee (nil/blank clears;
-   when not given, a status change that releases the assignee's own claim
-   clears it too, since it would hide the next phase from every other
-   worker; unclaimed moves such as UI drags keep it), :add-commits /
+   when not given, a status change while the assignee holds the claim clears
+   it, whoever makes the move, since it would hide the next phase from every
+   other worker; moves of cards the assignee doesn't hold keep it), :add-commits /
    :remove-commits (seqs of commit hashes; removals apply first) and
    :parent-id (nil/blank clears; must be on the same board and must not
    create a cycle).

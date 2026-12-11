@@ -291,7 +291,7 @@
                   :required ["repo_path"]}}
 
    {:name "take_task"
-    :description (str "Atomically claim a task from a queue. Pulls from the `status` queue (default: pending) and moves the task to `move_to` (default: in_progress), assigning you as worker. If task_id is omitted, auto-assigns the highest-priority (then oldest) unclaimed, unblocked task in the queue that is unassigned or assigned to you, optionally restricted to tasks having any of `tags`. Tasks assigned to another agent cannot be claimed. Changing a task's status via update_task releases the worker (and the assignee, if it was the claiming worker), so each lifecycle phase (planning, plan_review checking, implementation, review) is claimed separately. To claim in place (e.g. reviewing a plan without moving it), set move_to to the same status as the queue, and call release_task (or update_task with release=true) when finished so the card is not left locked. "
+    :description (str "Atomically claim a task from a queue. Pulls from the `status` queue (default: pending) and moves the task to `move_to` (default: in_progress), assigning you as worker. If task_id is omitted, auto-assigns the highest-priority (then oldest) unclaimed, unblocked task in the queue that is unassigned or assigned to you, optionally restricted to tasks having any of `tags`. Tasks assigned to another agent cannot be claimed. Changing a task's status via update_task releases the worker (and clears the assignee if the assignee held the claim, whoever moves it), so each lifecycle phase (planning, plan_review checking, implementation, review) is claimed separately. To claim in place (e.g. reviewing a plan without moving it), set move_to to the same status as the queue, and call release_task (or update_task with release=true) when finished so the card is not left locked. "
                       "Your claim lapses after " (config/claim-lease-hours) " idle hours (no add_note, update_task or take_task on the task); add_note or update_task keep it alive. "
                       "Lapsed claims count as unclaimed: another worker may take the task over (a takeover note is recorded), and the task reports claim_stale. Returns {task: <full details>}, or {status: \"empty\", queue} when auto-assign finds nothing (not an error). Pass wait_ms to block until a task arrives instead of polling.")
     :inputSchema {:type "object"
@@ -318,7 +318,7 @@
                   :required ["worker_name"]}}
 
    {:name "update_task"
-    :description "Update a task's status, title, description, persist flag, priority, tags, assignee, checklist, commits, parent, or dependencies. Status is validated against the board's allowed statuses (default lifecycle: pending, needs_owner, planning, plan_review, ready, in_progress, testing, in_review, done, rejected). Changing status releases the task's worker so the next phase can be claimed with take_task; if the worker was also the assignee, the assignee is cleared too (unless one is passed), so anyone can claim the next phase. 'blocked' is a computed status based on dependencies. The returned task carries its `checklist` and `checklist_complete`; moving to done with unticked checklist items is allowed but the response includes a `warning` naming them."
+    :description "Update a task's status, title, description, persist flag, priority, tags, assignee, checklist, commits, parent, or dependencies. Status is validated against the board's allowed statuses (default lifecycle: pending, needs_owner, planning, plan_review, ready, in_progress, testing, in_review, done, rejected). Changing status releases the task's worker so the next phase can be claimed with take_task; if the worker was also the assignee, the assignee is cleared too (unless one is passed), whoever makes the move, so anyone can claim the next phase. 'blocked' is a computed status based on dependencies. The returned task carries its `checklist` and `checklist_complete`; moving to done with unticked checklist items is allowed but the response includes a `warning` naming them."
     :inputSchema {:type "object"
                   :properties {:task_id {:type "string"
                                          :description "Task ID (or unique prefix) to update"}
@@ -339,7 +339,7 @@
                                       :items {:type "string"}
                                       :description "Replace all tags with these ([] clears them)"}
                                :assignee {:type "string"
-                                          :description "Reserve the task for this agent name (\"\" clears). Kept across status changes, except when the assignee itself holds the claim and moves the task."}
+                                          :description "Reserve the task for this agent name (\"\" clears). Kept across status changes, except when the assignee holds the claim at the time (whoever moves the task)."}
                                :checklist {:type "array"
                                            :items {:type "object"
                                                    :properties {:item {:type "string"}
@@ -1065,11 +1065,20 @@
       (respond (claim))
 
       :else
-      (.then (claim-when-available claim
-                                   *request-aborted?*
-                                   (:id (boards/get-board-by-repo repo-path))
-                                   (+ (js/Date.now) (min wait-ms max-wait-timeout-ms)))
-             respond))))
+      (let [aborted? *request-aborted?*]
+        (.then (claim-when-available claim
+                                     aborted?
+                                     (:id (boards/get-board-by-repo repo-path))
+                                     (+ (js/Date.now) (min wait-ms max-wait-timeout-ms)))
+               (fn [task]
+                 (if-not (and task (aborted?))
+                   (respond task)
+                   ;; Back to the queue it came from, so the next worker can claim it.
+                   (let [released (boards/update-task! (:id task) {:status (or status "pending") :release true
+                                                                   :assignee (:assignee task)
+                                                                   :note "claim released: requester disconnected"})]
+                     (sse/broadcast-all! :task-updated {:task released :repo-path repo-path})
+                     (respond nil)))))))))
 
 (defmethod handle-tool "update_task" [_ {:keys [task-id] :as params}]
   (let [task (boards/update-task! task-id (select-keys (dissoc params :task-id) boards/update-task-allowed-keys))
