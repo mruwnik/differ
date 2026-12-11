@@ -237,7 +237,7 @@
                                       :items {:type "string"}
                                       :description "Tags/labels (optional). Normalized: trimmed, lowercased, deduped."}
                                :assignee {:type "string"
-                                          :description "Agent name this task is reserved for (optional). Only a take_task with this worker_name can claim it, until the status changes."}
+                                          :description "Agent name this task is reserved for (optional). Only a take_task with this worker_name can claim it, until that worker moves it to another status."}
                                :checklist {:type "array"
                                            :items {:type "string"}
                                            :description "Ordered verification items still owed (optional), all starting unticked. For code tasks use e.g. [\"unit\", \"integration\", \"live\", \"review\"]. Tick items via update_task only with results, not plans."}
@@ -291,7 +291,7 @@
                   :required ["repo_path"]}}
 
    {:name "take_task"
-    :description (str "Atomically claim a task from a queue. Pulls from the `status` queue (default: pending) and moves the task to `move_to` (default: in_progress), assigning you as worker. If task_id is omitted, auto-assigns the highest-priority (then oldest) unclaimed, unblocked task in the queue that is unassigned or assigned to you, optionally restricted to tasks having any of `tags`. Tasks assigned to another agent cannot be claimed. Changing a task's status via update_task releases the worker and clears the assignee, so each lifecycle phase (planning, plan_review checking, implementation, review) is claimed separately. To claim in place (e.g. reviewing a plan without moving it), set move_to to the same status as the queue, and call release_task (or update_task with release=true) when finished so the card is not left locked. "
+    :description (str "Atomically claim a task from a queue. Pulls from the `status` queue (default: pending) and moves the task to `move_to` (default: in_progress), assigning you as worker. If task_id is omitted, auto-assigns the highest-priority (then oldest) unclaimed, unblocked task in the queue that is unassigned or assigned to you, optionally restricted to tasks having any of `tags`. Tasks assigned to another agent cannot be claimed. Changing a task's status via update_task releases the worker (and the assignee, if it was the claiming worker), so each lifecycle phase (planning, plan_review checking, implementation, review) is claimed separately. To claim in place (e.g. reviewing a plan without moving it), set move_to to the same status as the queue, and call release_task (or update_task with release=true) when finished so the card is not left locked. "
                       "Your claim lapses after " (config/claim-lease-hours) " idle hours (no add_note, update_task or take_task on the task); add_note or update_task keep it alive. "
                       "Lapsed claims count as unclaimed: another worker may take the task over (a takeover note is recorded), and the task reports claim_stale. Returns {task: <full details>}, or {status: \"empty\", queue} when auto-assign finds nothing (not an error). Pass wait_ms to block until a task arrives instead of polling.")
     :inputSchema {:type "object"
@@ -318,7 +318,7 @@
                   :required ["worker_name"]}}
 
    {:name "update_task"
-    :description "Update a task's status, title, description, persist flag, priority, tags, assignee, checklist, commits, parent, or dependencies. Status is validated against the board's allowed statuses (default lifecycle: pending, needs_owner, planning, plan_review, ready, in_progress, testing, in_review, done, rejected). Changing status releases the task's worker and clears the assignee (unless one is passed) so anyone can claim the next phase with take_task. 'blocked' is a computed status based on dependencies. The returned task carries its `checklist` and `checklist_complete`; moving to done with unticked checklist items is allowed but the response includes a `warning` naming them."
+    :description "Update a task's status, title, description, persist flag, priority, tags, assignee, checklist, commits, parent, or dependencies. Status is validated against the board's allowed statuses (default lifecycle: pending, needs_owner, planning, plan_review, ready, in_progress, testing, in_review, done, rejected). Changing status releases the task's worker so the next phase can be claimed with take_task; if the worker was also the assignee, the assignee is cleared too (unless one is passed), so anyone can claim the next phase. 'blocked' is a computed status based on dependencies. The returned task carries its `checklist` and `checklist_complete`; moving to done with unticked checklist items is allowed but the response includes a `warning` naming them."
     :inputSchema {:type "object"
                   :properties {:task_id {:type "string"
                                          :description "Task ID (or unique prefix) to update"}
@@ -339,7 +339,7 @@
                                       :items {:type "string"}
                                       :description "Replace all tags with these ([] clears them)"}
                                :assignee {:type "string"
-                                          :description "Reserve the task for this agent name (\"\" clears). Survives status changes."}
+                                          :description "Reserve the task for this agent name (\"\" clears). Kept across status changes, except when the assignee itself holds the claim and moves the task."}
                                :checklist {:type "array"
                                            :items {:type "object"
                                                    :properties {:item {:type "string"}
@@ -1016,16 +1016,34 @@
    callers loop on timed_out."
   50000)
 
+(defn- non-negative-integer?
+  "A value is valid for since-seq / timeout-ms / max-events / wait-ms only if it is
+   nil (use default) or a non-negative integer. Rejects strings, floats,
+   negatives, and booleans (which are technically integers in cljs/JS)."
+  [v]
+  (or (nil? v)
+      (and (number? v)
+           (not (boolean? v))
+           (integer? v)
+           (not (neg? v)))))
+
+(def ^:dynamic *request-aborted?*
+  "Bound by mcp-handler for the synchronous part of a request; true once the
+   client has gone away. Long-running handlers must capture it before going
+   async."
+  (constantly false))
+
 (defn- claim-when-available
-  "Promise of a claimed task, or nil once `deadline` passes. Retries the
-   claim on every change to the board."
-  [claim board-id deadline]
-  (if-let [task (claim)]
+  "Promise of a claimed task, or nil once `deadline` passes or the client
+   has gone away (a claim then would lock the card to a worker that never
+   sees it). Retries the claim on every change to the board."
+  [claim aborted? board-id deadline]
+  (if-let [task (when-not (aborted?) (claim))]
     (js/Promise.resolve task)
     (let [remaining (- deadline (js/Date.now))]
-      (if (pos? remaining)
+      (if (and (pos? remaining) (not (aborted?)))
         (.then (boards/next-board-change board-id remaining)
-               #(claim-when-available claim board-id deadline))
+               #(claim-when-available claim aborted? board-id deadline))
         (js/Promise.resolve nil)))))
 
 (defmethod handle-tool "take_task" [_ {:keys [task-id repo-path worker-name worker-id note status move-to tags wait-ms]}]
@@ -1039,9 +1057,16 @@
                     {:status "empty" :queue (or status "pending")}
                     (do (sse/broadcast-all! :task-updated {:task task :repo-path (:repo-path (boards/get-board (:board-id task)))})
                         {:task task})))]
-    (if (or task-id (not (pos? wait-ms)))
+    (cond
+      (not (non-negative-integer? wait-ms))
+      {:error "wait_ms must be a non-negative integer"}
+
+      (or task-id (not (pos? wait-ms)))
       (respond (claim))
+
+      :else
       (.then (claim-when-available claim
+                                   *request-aborted?*
                                    (:id (boards/get-board-by-repo repo-path))
                                    (+ (js/Date.now) (min wait-ms max-wait-timeout-ms)))
              respond))))
@@ -1161,17 +1186,6 @@
       (if-let [parsed (sessions/parse-project project)]
         (sessions/list-github-prs (assoc parsed :state state :limit limit))
         {:error (str "Invalid project format: " project)}))))
-
-(defn- non-negative-integer?
-  "A value is valid for since-seq / timeout-ms / max-events only if it is
-   nil (use default) or a non-negative integer. Rejects strings, floats,
-   negatives, and booleans (which are technically integers in cljs/JS)."
-  [v]
-  (or (nil? v)
-      (and (number? v)
-           (not (boolean? v))
-           (integer? v)
-           (not (neg? v)))))
 
 (def ^:private github-scope-prefix "github:")
 (def ^:private session-scope-prefix "session:")
@@ -1358,7 +1372,10 @@
                           :message "Valid Bearer token required"}))
           ;; Auth OK or not required - process request
           (try
-            (let [result (handle-method method params)]
+            (let [closed? (atom false)
+                  _ (.on res "close" #(reset! closed? true))
+                  result (binding [*request-aborted?* #(deref closed?)]
+                           (handle-method method params))]
               ;; Handle Promise results (for future async tools)
               (if (instance? js/Promise result)
                 (-> result

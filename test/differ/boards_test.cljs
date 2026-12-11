@@ -978,7 +978,10 @@
       (is (= "bob" (:assignee (boards/update-task! (:id task) {:assignee "bob"})))))
     (testing "omitting assignee leaves it unchanged"
       (is (= "bob" (:assignee (boards/update-task! (:id task) {:title "renamed"})))))
-    (testing "status change clears the assignee, so the next phase is claimable by anyone"
+    (testing "unclaimed status change (human drag, column removal) keeps the assignee"
+      (is (= "bob" (:assignee (boards/update-task! (:id task) {:status "ready"})))))
+    (testing "status change by the claiming assignee clears it, so the next phase is claimable by anyone"
+      (boards/take-task! {:task-id (:id task) :worker-name "bob" :status "ready"})
       (is (nil? (:assignee (boards/update-task! (:id task) {:status "testing"})))))
     (testing "an assignee given with the status change is kept"
       (is (= "carol" (:assignee (boards/update-task! (:id task) {:status "in_review" :assignee "carol"})))))
@@ -2107,24 +2110,27 @@
 (deftest remove-board-status-moves-tasks-test
   (let [board (fresh-board)
         repo (:repo-path board)
-        moved (boards/create-task! {:repo-path repo :title "moved"})
+        moved (boards/create-task! {:repo-path repo :title "moved" :assignee "alice"})
         untouched (boards/create-task! {:repo-path repo :title "untouched"})]
     (boards/update-task! (:id moved) {:status "testing"})
     (boards/take-task! {:task-id (:id moved) :worker-name "alice"
                         :status "testing" :move-to "testing"})
     (boards/remove-board-status! (:id board) "testing" {:move-to "in_review"})
-    (is (= {:status "in_review" :worker-name nil}
-           (select-keys (boards/get-task (:id moved)) [:status :worker-name])))
+    (is (= {:status "in_review" :worker-name nil :assignee "alice"}
+           (select-keys (boards/get-task (:id moved)) [:status :worker-name :assignee])))
     (is (= "pending" (:status (boards/get-task (:id untouched)))))
     (is (not (some #{"testing"} (:statuses (boards/get-board (:id board))))))))
 
 (deftest task-mutations-notify-board-waiters-test
-  (let [board (boards/get-or-create-board! "/tmp/notify")
-        notified (atom [])]
+  (let [repo "/tmp/notify"
+        board-id (:id (boards/get-or-create-board! repo))
+        notified (atom [])
+        task-id (atom nil)
+        steps [["create" #(reset! task-id (:id (boards/create-task! {:repo-path repo :title "t"})))]
+               ["take" #(boards/take-task! {:task-id @task-id :worker-name "w"})]
+               ["note" #(boards/add-note! {:task-id @task-id :author "w" :content "n"})]
+               ["update" #(boards/update-task! @task-id {:status "in_review"})]
+               ["release" #(boards/release-task! @task-id {})]]]
     (with-redefs [boards/notify-board-changed! #(swap! notified conj %)]
-      (let [task (boards/create-task! {:repo-path "/tmp/notify" :title "t"})]
-        (boards/take-task! {:task-id (:id task) :worker-name "w"})
-        (boards/update-task! (:id task) {:status "in_review"})
-        (boards/release-task! (:id task) {})))
-    (is (every? #{(:id board)} @notified))
-    (is (<= 4 (count @notified)))))
+      (is (= (into {} (map (fn [[k _]] [k [board-id]]) steps))
+             (into {} (map (fn [[k f]] (reset! notified []) (f) [k @notified]) steps)))))))

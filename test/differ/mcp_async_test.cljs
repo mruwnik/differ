@@ -12,7 +12,9 @@
             [differ.boards :as boards]
             [differ.backend.protocol :as proto]
             [differ.db :as db]
-            [differ.sessions :as sessions]))
+            [differ.sessions :as sessions]
+            [differ.oauth :as oauth]
+            ["events" :refer [EventEmitter]]))
 
 ;; No shared env needed — each test stubs the boards fns it calls.
 (use-fixtures :each
@@ -132,3 +134,34 @@
            (-> (mcp/handle-tool "take_task" {:repo-path "/tmp/r" :worker-name "w" :wait-ms 20})
                (.then #(is (= {:status "empty" :queue "pending"} %)))
                (.finally #(do (restore!) (done)))))))
+
+(deftest take-task-rejects-invalid-wait-ms-test
+  (doseq [wait-ms ["5000" -1 1.5 true]]
+    (with-redefs [boards/take-task! (fn [_] (throw (js/Error. "must not claim")))]
+      (is (= {:error "wait_ms must be a non-negative integer"}
+             (mcp/handle-tool "take_task" {:repo-path "/tmp/r" :worker-name "w" :wait-ms wait-ms}))))))
+
+(deftest take-task-wait-stops-claiming-once-client-disconnects-test
+  (async done
+         (let [restore-board! (stub-board! [nil {:id "t" :board-id "b"}])
+               verify-token oauth/verify-token
+               res (EventEmitter.)
+               req #js {:headers #js {:authorization "Bearer t"}
+                        :body #js {:jsonrpc "2.0" :id 1 :method "tools/call"
+                                   :params #js {:name "take_task"
+                                                :arguments #js {:repo_path "/tmp/r" :worker_name "w" :wait_ms 5000}}}}
+               responded (js/Promise. (fn [resolve]
+                                        (set! (.-status res) (fn [_] res))
+                                        (set! (.-json res) resolve)))]
+           (set! oauth/verify-token (constantly true))
+           (mcp/mcp-handler req res)
+           (.emit res "close")
+           (boards/notify-board-changed! "b")
+           (-> responded
+               (.then (fn [^js body]
+                        (is (= {:status "empty" :queue "pending"}
+                               (js->clj (js/JSON.parse (.-text (aget body "result" "content" 0)))
+                                        :keywordize-keys true)))))
+               (.finally #(do (set! oauth/verify-token verify-token)
+                              (restore-board!)
+                              (done)))))))
