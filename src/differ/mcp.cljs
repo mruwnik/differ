@@ -1065,20 +1065,11 @@
       (respond (claim))
 
       :else
-      (let [aborted? *request-aborted?*]
-        (.then (claim-when-available claim
-                                     aborted?
-                                     (:id (boards/get-board-by-repo repo-path))
-                                     (+ (js/Date.now) (min wait-ms max-wait-timeout-ms)))
-               (fn [task]
-                 (if-not (and task (aborted?))
-                   (respond task)
-                   ;; Back to the queue it came from, so the next worker can claim it.
-                   (let [released (boards/update-task! (:id task) {:status (or status "pending") :release true
-                                                                   :assignee (:assignee task)
-                                                                   :note "claim released: requester disconnected"})]
-                     (sse/broadcast-all! :task-updated {:task released :repo-path repo-path})
-                     (respond nil)))))))))
+      (.then (claim-when-available claim
+                                   *request-aborted?*
+                                   (:id (boards/get-board-by-repo repo-path))
+                                   (+ (js/Date.now) (min wait-ms max-wait-timeout-ms)))
+             respond))))
 
 (defmethod handle-tool "update_task" [_ {:keys [task-id] :as params}]
   (let [task (boards/update-task! task-id (select-keys (dissoc params :task-id) boards/update-task-allowed-keys))

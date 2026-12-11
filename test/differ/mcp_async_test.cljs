@@ -165,23 +165,3 @@
                (.finally #(do (set! oauth/verify-token verify-token)
                               (restore-board!)
                               (done)))))))
-
-(deftest take-task-wait-releases-claim-made-as-client-disconnects-test
-  (async done
-         (let [restore-board! (stub-board! [{:id "t" :board-id "b" :assignee "w"}])
-               take-task! boards/take-task!
-               update-task! boards/update-task!
-               aborted? (atom false)
-               released (atom nil)]
-           (set! boards/take-task! (fn [opts] (let [t (take-task! opts)] (reset! aborted? true) t)))
-           (set! boards/update-task! (fn [id opts] (reset! released [id opts])))
-           (-> (binding [mcp/*request-aborted?* #(deref aborted?)]
-                 (mcp/handle-tool "take_task" {:repo-path "/tmp/r" :worker-name "w" :status "ready" :wait-ms 5000}))
-               (.then (fn [r]
-                        (is (= {:status "empty" :queue "ready"} r))
-                        (is (= ["t" {:status "ready" :release true :assignee "w"
-                                     :note "claim released: requester disconnected"}]
-                               @released))))
-               (.finally #(do (set! boards/update-task! update-task!)
-                              (restore-board!)
-                              (done)))))))
