@@ -96,3 +96,39 @@
                                (select-keys @captured [:body :event :commit-sha])))))
                (.catch #(is false (str "rejected: " %)))
                (.finally done)))))
+
+(deftest take-task-empty-queue-is-a-status-not-an-error-test
+  (with-redefs [boards/take-task! (constantly nil)]
+    (is (= {:status "empty" :queue "in_review"}
+           (mcp/handle-tool "take_task" {:repo-path "/tmp/r" :worker-name "w" :status "in_review"})))))
+
+(defn- stub-board!
+  "Stub the board fns take_task uses, claims answered in order from
+   `claims`. set! rather than with-redefs: the retry runs after the body
+   returns. Returns a fn restoring the originals."
+  [claims]
+  (let [originals [boards/get-board-by-repo boards/get-board boards/take-task!]
+        remaining (atom claims)]
+    (set! boards/get-board-by-repo (constantly {:id "b"}))
+    (set! boards/get-board (constantly {:id "b" :repo-path "/tmp/r"}))
+    (set! boards/take-task! (fn [_] (let [[t] @remaining] (swap! remaining rest) t)))
+    #(let [[a b c] originals]
+       (set! boards/get-board-by-repo a)
+       (set! boards/get-board b)
+       (set! boards/take-task! c))))
+
+(deftest take-task-wait-claims-a-task-that-arrives-test
+  (async done
+         (let [restore! (stub-board! [nil {:id "t" :board-id "b"}])
+               p (mcp/handle-tool "take_task" {:repo-path "/tmp/r" :worker-name "w" :wait-ms 5000})]
+           (boards/notify-board-changed! "b")
+           (-> p
+               (.then #(is (= "t" (get-in % [:task :id]))))
+               (.finally #(do (restore!) (done)))))))
+
+(deftest take-task-wait-times-out-as-empty-test
+  (async done
+         (let [restore! (stub-board! [])]
+           (-> (mcp/handle-tool "take_task" {:repo-path "/tmp/r" :worker-name "w" :wait-ms 20})
+               (.then #(is (= {:status "empty" :queue "pending"} %)))
+               (.finally #(do (restore!) (done)))))))

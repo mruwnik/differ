@@ -237,7 +237,7 @@
                                       :items {:type "string"}
                                       :description "Tags/labels (optional). Normalized: trimmed, lowercased, deduped."}
                                :assignee {:type "string"
-                                          :description "Agent name this task is reserved for (optional). Only a take_task with this worker_name can claim it."}
+                                          :description "Agent name this task is reserved for (optional). Only a take_task with this worker_name can claim it, until the status changes."}
                                :checklist {:type "array"
                                            :items {:type "string"}
                                            :description "Ordered verification items still owed (optional), all starting unticked. For code tasks use e.g. [\"unit\", \"integration\", \"live\", \"review\"]. Tick items via update_task only with results, not plans."}
@@ -291,9 +291,9 @@
                   :required ["repo_path"]}}
 
    {:name "take_task"
-    :description (str "Atomically claim a task from a queue. Pulls from the `status` queue (default: pending) and moves the task to `move_to` (default: in_progress), assigning you as worker. If task_id is omitted, auto-assigns the highest-priority (then oldest) unclaimed, unblocked task in the queue that is unassigned or assigned to you, optionally restricted to tasks having any of `tags`. Tasks assigned to another agent cannot be claimed. Changing a task's status via update_task releases the worker, so each lifecycle phase (planning, plan_review checking, implementation, review) is claimed separately. To claim in place (e.g. reviewing a plan without moving it), set move_to to the same status as the queue, and call release_task (or update_task with release=true) when finished so the card is not left locked. "
+    :description (str "Atomically claim a task from a queue. Pulls from the `status` queue (default: pending) and moves the task to `move_to` (default: in_progress), assigning you as worker. If task_id is omitted, auto-assigns the highest-priority (then oldest) unclaimed, unblocked task in the queue that is unassigned or assigned to you, optionally restricted to tasks having any of `tags`. Tasks assigned to another agent cannot be claimed. Changing a task's status via update_task releases the worker and clears the assignee, so each lifecycle phase (planning, plan_review checking, implementation, review) is claimed separately. To claim in place (e.g. reviewing a plan without moving it), set move_to to the same status as the queue, and call release_task (or update_task with release=true) when finished so the card is not left locked. "
                       "Your claim lapses after " (config/claim-lease-hours) " idle hours (no add_note, update_task or take_task on the task); add_note or update_task keep it alive. "
-                      "Lapsed claims count as unclaimed: another worker may take the task over (a takeover note is recorded), and the task reports claim_stale. Returns full task details.")
+                      "Lapsed claims count as unclaimed: another worker may take the task over (a takeover note is recorded), and the task reports claim_stale. Returns {task: <full details>}, or {status: \"empty\", queue} when auto-assign finds nothing (not an error). Pass wait_ms to block until a task arrives instead of polling.")
     :inputSchema {:type "object"
                   :properties {:task_id {:type "string"
                                          :description "Task ID or unique prefix to claim (optional - omit to auto-assign next available task)"}
@@ -311,11 +311,14 @@
                                       :description "Optional note to add when claiming"}
                                :tags {:type "array"
                                       :items {:type "string"}
-                                      :description "Auto-assign only: restrict to tasks having ANY of these tags (e.g. a worker specialised in [\"security\"]). Ignored when task_id is given."}}
+                                      :description "Auto-assign only: restrict to tasks having ANY of these tags (e.g. a worker specialised in [\"security\"]). Ignored when task_id is given."}
+                               :wait_ms {:type "integer"
+                                         :minimum 0
+                                         :description "Auto-assign only: if the queue is empty, block up to this many ms for a claimable task (capped at 50000) before returning status \"empty\". Default 0."}}
                   :required ["worker_name"]}}
 
    {:name "update_task"
-    :description "Update a task's status, title, description, persist flag, priority, tags, assignee, checklist, commits, parent, or dependencies. Status is validated against the board's allowed statuses (default lifecycle: pending, needs_owner, planning, plan_review, ready, in_progress, testing, in_review, done, rejected). Changing status releases the task's worker so the next phase can be claimed with take_task; the assignee is kept. 'blocked' is a computed status based on dependencies. The returned task carries its `checklist` and `checklist_complete`; moving to done with unticked checklist items is allowed but the response includes a `warning` naming them."
+    :description "Update a task's status, title, description, persist flag, priority, tags, assignee, checklist, commits, parent, or dependencies. Status is validated against the board's allowed statuses (default lifecycle: pending, needs_owner, planning, plan_review, ready, in_progress, testing, in_review, done, rejected). Changing status releases the task's worker and clears the assignee (unless one is passed) so anyone can claim the next phase with take_task. 'blocked' is a computed status based on dependencies. The returned task carries its `checklist` and `checklist_complete`; moving to done with unticked checklist items is allowed but the response includes a `warning` naming them."
     :inputSchema {:type "object"
                   :properties {:task_id {:type "string"
                                          :description "Task ID (or unique prefix) to update"}
@@ -1007,15 +1010,41 @@
                          :search search :fields fields :limit limit})
     {:tasks [] :total 0}))
 
-(defmethod handle-tool "take_task" [_ {:keys [task-id repo-path worker-name worker-id note status move-to tags]}]
+(def ^:private max-wait-timeout-ms
+  "Ceiling on wait_for_event's timeout. MCP clients (the TS SDK defaults to
+   60s) abort requests that take longer, so longer waits are clamped and
+   callers loop on timed_out."
+  50000)
+
+(defn- claim-when-available
+  "Promise of a claimed task, or nil once `deadline` passes. Retries the
+   claim on every change to the board."
+  [claim board-id deadline]
+  (if-let [task (claim)]
+    (js/Promise.resolve task)
+    (let [remaining (- deadline (js/Date.now))]
+      (if (pos? remaining)
+        (.then (boards/next-board-change board-id remaining)
+               #(claim-when-available claim board-id deadline))
+        (js/Promise.resolve nil)))))
+
+(defmethod handle-tool "take_task" [_ {:keys [task-id repo-path worker-name worker-id note status move-to tags wait-ms]}]
   (when (and (nil? task-id) (nil? repo-path))
     (throw (js/Error. "Either task_id or repo_path is required")))
-  (let [task (boards/take-task! {:task-id task-id :repo-path repo-path
-                                 :worker-name worker-name :worker-id worker-id :note note
-                                 :status status :move-to move-to :tags tags})
-        board (boards/get-board (:board-id task))]
-    (sse/broadcast-all! :task-updated {:task task :repo-path (:repo-path board)})
-    {:task task}))
+  (let [claim #(boards/take-task! {:task-id task-id :repo-path repo-path
+                                   :worker-name worker-name :worker-id worker-id :note note
+                                   :status status :move-to move-to :tags tags})
+        respond (fn [task]
+                  (if-not task
+                    {:status "empty" :queue (or status "pending")}
+                    (do (sse/broadcast-all! :task-updated {:task task :repo-path (:repo-path (boards/get-board (:board-id task)))})
+                        {:task task})))]
+    (if (or task-id (not (pos? wait-ms)))
+      (respond (claim))
+      (.then (claim-when-available claim
+                                   (:id (boards/get-board-by-repo repo-path))
+                                   (+ (js/Date.now) (min wait-ms max-wait-timeout-ms)))
+             respond))))
 
 (defmethod handle-tool "update_task" [_ {:keys [task-id] :as params}]
   (let [task (boards/update-task! task-id (select-keys (dissoc params :task-id) boards/update-task-allowed-keys))
@@ -1143,12 +1172,6 @@
            (not (boolean? v))
            (integer? v)
            (not (neg? v)))))
-
-(def ^:private max-wait-timeout-ms
-  "Ceiling on wait_for_event's timeout. MCP clients (the TS SDK defaults to
-   60s) abort requests that take longer, so longer waits are clamped and
-   callers loop on timed_out."
-  50000)
 
 (def ^:private github-scope-prefix "github:")
 (def ^:private session-scope-prefix "session:")
